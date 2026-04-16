@@ -1,0 +1,2347 @@
+#include "ins_fusion/nav/vehicle_eskf_3d.h"
+
+#include <algorithm>
+#include <Eigen/Cholesky>
+
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+
+namespace ins_fusion::nav {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+using Vector3d = Eigen::Vector3d;
+using Matrix3d = Eigen::Matrix3d;
+using RowVectorState = Eigen::Matrix<double, 1, VehicleEskf3D::kErrorStateDim>;
+using Matrix3x13 = Eigen::Matrix<double, 3, VehicleEskf3D::kErrorStateDim>;
+
+core::Quaternion QuaternionFromRollPitchYaw(
+    double roll_rad,
+    double pitch_rad,
+    double yaw_rad
+);
+
+double NormalizeAngle(double angle_rad) {
+    while (angle_rad > kPi) {
+        angle_rad -= 2.0 * kPi;
+    }
+    while (angle_rad < -kPi) {
+        angle_rad += 2.0 * kPi;
+    }
+    return angle_rad;
+}
+
+double YawFromQuaternion(const core::Quaternion& q) {
+    const double norm =
+        std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    const core::Quaternion q_normalized = norm > 1e-12
+        ? core::Quaternion{q.w / norm, q.x / norm, q.y / norm, q.z / norm}
+        : core::Quaternion{};
+    const double siny_cosp =
+        2.0 * (q_normalized.w * q_normalized.z + q_normalized.x * q_normalized.y);
+    const double cosy_cosp =
+        1.0 - 2.0 * (q_normalized.y * q_normalized.y + q_normalized.z * q_normalized.z);
+    return std::atan2(siny_cosp, cosy_cosp);
+}
+
+core::Quaternion QuaternionFromYaw(double yaw_rad) {
+    const double half = 0.5 * yaw_rad;
+    return core::Quaternion{
+        std::cos(half),
+        0.0,
+        0.0,
+        std::sin(half),
+    };
+}
+
+core::Quaternion NormalizeQuaternion(const core::Quaternion& q) {
+    const double norm =
+        std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    if (norm <= 1e-12) {
+        return {};
+    }
+
+    return core::Quaternion{
+        q.w / norm,
+        q.x / norm,
+        q.y / norm,
+        q.z / norm,
+    };
+}
+
+core::Quaternion QuaternionMultiply(
+    const core::Quaternion& lhs,
+    const core::Quaternion& rhs
+) {
+    return core::Quaternion{
+        lhs.w * rhs.w - lhs.x * rhs.x - lhs.y * rhs.y - lhs.z * rhs.z,
+        lhs.w * rhs.x + lhs.x * rhs.w + lhs.y * rhs.z - lhs.z * rhs.y,
+        lhs.w * rhs.y - lhs.x * rhs.z + lhs.y * rhs.w + lhs.z * rhs.x,
+        lhs.w * rhs.z + lhs.x * rhs.y - lhs.y * rhs.x + lhs.z * rhs.w,
+    };
+}
+
+Matrix3d RotationMatrixFromQuaternion(const core::Quaternion& q_raw) {
+    const core::Quaternion q = NormalizeQuaternion(q_raw);
+
+    const double ww = q.w * q.w;
+    const double xx = q.x * q.x;
+    const double yy = q.y * q.y;
+    const double zz = q.z * q.z;
+    const double wx = q.w * q.x;
+    const double wy = q.w * q.y;
+    const double wz = q.w * q.z;
+    const double xy = q.x * q.y;
+    const double xz = q.x * q.z;
+    const double yz = q.y * q.z;
+
+    Matrix3d rotation = Matrix3d::Zero();
+    rotation(0, 0) = ww + xx - yy - zz;
+    rotation(0, 1) = 2.0 * (xy - wz);
+    rotation(0, 2) = 2.0 * (xz + wy);
+    rotation(1, 0) = 2.0 * (xy + wz);
+    rotation(1, 1) = ww - xx + yy - zz;
+    rotation(1, 2) = 2.0 * (yz - wx);
+    rotation(2, 0) = 2.0 * (xz - wy);
+    rotation(2, 1) = 2.0 * (yz + wx);
+    rotation(2, 2) = ww - xx - yy + zz;
+    return rotation;
+}
+
+Matrix3d RotationMatrixFromRollPitchYaw(
+    double roll_rad,
+    double pitch_rad,
+    double yaw_rad
+) {
+    // 固定安装角和姿态传播都共用同一套 roll/pitch/yaw 约定。
+    // 为了避免“一个地方用欧拉角公式，另一个地方用四元数公式”导致的口径不一致，
+    // 这里直接复用同一套 quaternion 构造，再转成旋转矩阵。
+    return RotationMatrixFromQuaternion(
+        QuaternionFromRollPitchYaw(roll_rad, pitch_rad, yaw_rad)
+    );
+}
+
+Matrix3d SkewSymmetricMatrix(const Vector3d& vector) {
+    Matrix3d skew = Matrix3d::Zero();
+    skew(0, 1) = -vector.z();
+    skew(0, 2) = vector.y();
+    skew(1, 0) = vector.z();
+    skew(1, 2) = -vector.x();
+    skew(2, 0) = -vector.y();
+    skew(2, 1) = vector.x();
+    return skew;
+}
+
+core::Quaternion QuaternionFromRollPitchYaw(
+    double roll_rad,
+    double pitch_rad,
+    double yaw_rad
+) {
+    const double half_roll = 0.5 * roll_rad;
+    const double half_pitch = 0.5 * pitch_rad;
+    const double half_yaw = 0.5 * yaw_rad;
+
+    const double cr = std::cos(half_roll);
+    const double sr = std::sin(half_roll);
+    const double cp = std::cos(half_pitch);
+    const double sp = std::sin(half_pitch);
+    const double cy = std::cos(half_yaw);
+    const double sy = std::sin(half_yaw);
+
+    return NormalizeQuaternion(core::Quaternion{
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    });
+}
+
+Matrix3d ImuToVehicleRotationMatrix(const VehicleEskf3DConfig& config) {
+    // 这个固定矩阵把“IMU 原始坐标系”里的向量旋转到“车体系”。
+    //
+    // 也就是说：
+    //   v_vehicle = C_vi * v_imu
+    //
+    // 这里先只支持一个常量安装外参，而不直接扩成安装角状态，
+    // 原因很务实：
+    // 1. 当前最急需确认的是 3D nominal 退化是不是因为安装没配对
+    // 2. 固定外参更容易做 A/B 回放和离线扫参
+    // 3. 只有当固定外参基本成立后，再把残余安装误差扩成状态才有意义
+    return RotationMatrixFromRollPitchYaw(
+        config.imu_to_vehicle_roll_rad,
+        config.imu_to_vehicle_pitch_rad,
+        config.imu_to_vehicle_yaw_rad
+    );
+}
+
+void RollPitchFromQuaternion(
+    const core::Quaternion& q_raw,
+    double* roll_rad,
+    double* pitch_rad
+) {
+    const core::Quaternion q = NormalizeQuaternion(q_raw);
+
+    const double sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z);
+    const double cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+    *roll_rad = std::atan2(sinr_cosp, cosr_cosp);
+
+    const double sinp = 2.0 * (q.w * q.y - q.z * q.x);
+    if (std::abs(sinp) >= 1.0) {
+        *pitch_rad = std::copysign(kPi / 2.0, sinp);
+    } else {
+        *pitch_rad = std::asin(sinp);
+    }
+}
+
+core::Quaternion QuaternionFromAccelAndYaw(
+    const core::Vector3& accel_mps2,
+    double yaw_rad
+) {
+    const Vector3d accel{accel_mps2.x, accel_mps2.y, accel_mps2.z};
+    const double accel_norm = accel.norm();
+    if (accel_norm <= 1e-6) {
+        return QuaternionFromYaw(yaw_rad);
+    }
+
+    // 静止或低动态时，加速度计测到的是“比力”，方向大致等于 -gravity。
+    // 因此这里先取反，把它还原成“重力在车体系里的方向”，再做 roll/pitch 对准。
+    const Vector3d gravity_body = -accel / accel_norm;
+    const double roll_rad = std::atan2(gravity_body.y(), gravity_body.z());
+    const double pitch_rad = std::atan2(
+        -gravity_body.x(),
+        std::sqrt(gravity_body.y() * gravity_body.y() + gravity_body.z() * gravity_body.z())
+    );
+    return QuaternionFromRollPitchYaw(roll_rad, pitch_rad, yaw_rad);
+}
+
+void RollPitchFromAccel(
+    const core::Vector3& accel_mps2,
+    double* roll_rad,
+    double* pitch_rad
+) {
+    // 这里复用“重力对准 + 任意 yaw”的同一套口径。
+    // 原因是 accel 本身只能观测 tilt，观测不到 yaw；
+    // 因此只要用同一套重力几何关系提取 roll/pitch 即可。
+    const core::Quaternion tilt_q = QuaternionFromAccelAndYaw(accel_mps2, 0.0);
+    RollPitchFromQuaternion(tilt_q, roll_rad, pitch_rad);
+}
+
+core::Quaternion ReplaceYawPreserveTilt(
+    const core::Quaternion& q_nb,
+    double yaw_rad
+) {
+    double roll_rad = 0.0;
+    double pitch_rad = 0.0;
+    RollPitchFromQuaternion(q_nb, &roll_rad, &pitch_rad);
+    return QuaternionFromRollPitchYaw(roll_rad, pitch_rad, yaw_rad);
+}
+
+core::Quaternion BlendTiltFromAccel(
+    const core::Quaternion& q_nb,
+    const core::Vector3& accel_mps2,
+    double alpha
+) {
+    const double yaw_rad = YawFromQuaternion(q_nb);
+    const core::Quaternion accel_tilt_q = QuaternionFromAccelAndYaw(accel_mps2, yaw_rad);
+
+    double current_roll_rad = 0.0;
+    double current_pitch_rad = 0.0;
+    RollPitchFromQuaternion(q_nb, &current_roll_rad, &current_pitch_rad);
+
+    double measured_roll_rad = 0.0;
+    double measured_pitch_rad = 0.0;
+    RollPitchFromQuaternion(accel_tilt_q, &measured_roll_rad, &measured_pitch_rad);
+
+    const double blended_roll_rad =
+        current_roll_rad +
+        alpha * NormalizeAngle(measured_roll_rad - current_roll_rad);
+    const double blended_pitch_rad =
+        current_pitch_rad +
+        alpha * NormalizeAngle(measured_pitch_rad - current_pitch_rad);
+    return QuaternionFromRollPitchYaw(blended_roll_rad, blended_pitch_rad, yaw_rad);
+}
+
+core::Quaternion IntegrateQuaternion(
+    const core::Quaternion& q_nb,
+    const Vector3d& gyro_body_radps,
+    double dt_s
+) {
+    const Vector3d rotation_vector = gyro_body_radps * dt_s;
+    const double angle_rad = rotation_vector.norm();
+
+    core::Quaternion delta_q{};
+    if (angle_rad < 1e-12) {
+        delta_q = core::Quaternion{
+            1.0,
+            0.5 * rotation_vector.x(),
+            0.5 * rotation_vector.y(),
+            0.5 * rotation_vector.z(),
+        };
+    } else {
+        const double half_angle = 0.5 * angle_rad;
+        const Vector3d axis = rotation_vector / angle_rad;
+        const double sin_half = std::sin(half_angle);
+        delta_q = core::Quaternion{
+            std::cos(half_angle),
+            axis.x() * sin_half,
+            axis.y() * sin_half,
+            axis.z() * sin_half,
+        };
+    }
+
+    return NormalizeQuaternion(QuaternionMultiply(q_nb, delta_q));
+}
+
+double Norm(const core::Vector3& value) {
+    return std::sqrt(value.x * value.x + value.y * value.y + value.z * value.z);
+}
+
+Vector3d ToEigen(const core::Vector3& value) {
+    return Vector3d{value.x, value.y, value.z};
+}
+
+core::Vector3 ToCore(const Vector3d& value) {
+    return core::Vector3{value.x(), value.y(), value.z()};
+}
+
+Vector3d BodyVelocityFromNominal(const core::NominalState3D& state) {
+    const Matrix3d c_nb = RotationMatrixFromQuaternion(state.q_nb);
+    const Matrix3d c_bn = c_nb.transpose();
+    return c_bn * ToEigen(state.velocity_ned_mps);
+}
+
+Vector3d NominalVelocityFromBody(
+    const core::Quaternion& q_nb,
+    const Vector3d& body_velocity_mps
+) {
+    return RotationMatrixFromQuaternion(q_nb) * body_velocity_mps;
+}
+
+std::string FormatNis(double nis_value) {
+    std::ostringstream stream;
+    stream << std::fixed << std::setprecision(3) << nis_value;
+    return stream.str();
+}
+
+std::string FormatFixed(double value, int precision) {
+    std::ostringstream stream;
+    stream << std::fixed << std::setprecision(precision) << value;
+    return stream.str();
+}
+
+int RecoveryAcceptedFixIndexAfterWarmup(
+    int consecutive_stable_fix_count,
+    int warmup_fix_threshold
+) {
+    if (consecutive_stable_fix_count < warmup_fix_threshold) {
+        return 0;
+    }
+
+    return consecutive_stable_fix_count - warmup_fix_threshold + 1;
+}
+
+template <int MeasurementDim>
+bool RunKalmanUpdate(
+    const Eigen::Matrix<double, MeasurementDim, 1>& innovation,
+    const Eigen::Matrix<double, MeasurementDim, VehicleEskf3D::kErrorStateDim>& H,
+    const Eigen::Matrix<double, MeasurementDim, MeasurementDim>& R,
+    double nis_gate,
+    VehicleEskf3D::ErrorMatrix* covariance,
+    VehicleEskf3D::ErrorVector* dx_out,
+    double* nis_out
+) {
+    const auto& P = *covariance;
+
+    // 创新协方差：
+    //   S = H * P * H' + R
+    //
+    // 其中：
+    //   H：把 13 维误差状态映射到量测空间的 Jacobian
+    //   P：当前 13x13 误差协方差
+    //   R：当前量测空间下的量测噪声协方差
+    //
+    // 直观理解：
+    //   如果 P 很大，说明我们本来就不确定，创新大一些也正常；
+    //   如果 R 很大，说明量测本身就嘈杂，也不应过分相信创新。
+    const Eigen::Matrix<double, MeasurementDim, MeasurementDim> innovation_covariance =
+        H * P * H.transpose() + R;
+
+    const Eigen::LDLT<Eigen::Matrix<double, MeasurementDim, MeasurementDim>> solver(
+        innovation_covariance
+    );
+    if (solver.info() != Eigen::Success) {
+        return false;
+    }
+
+    // NIS = innovation' * S^-1 * innovation
+    //
+    // 这里把 NIS 当成最基础的鲁棒门控。
+    // 如果 NIS 很大，说明“当前创新”相对于“当前协方差和量测噪声”来说过于离谱，
+    // 通常意味着量测异常、模型不匹配，或者当前状态已经明显跑偏。
+    const Eigen::Matrix<double, MeasurementDim, 1> weighted_innovation =
+        solver.solve(innovation);
+    const double nis = innovation.dot(weighted_innovation);
+    if (nis > nis_gate) {
+        if (nis_out != nullptr) {
+            *nis_out = nis;
+        }
+        return false;
+    }
+
+    // Kalman 增益：
+    //   K = P * H' * S^-1
+    //
+    // K 的作用是把“量测空间里的创新”转换成“13 维误差状态修正量”。
+    // 哪些状态更不确定、哪些量测更可靠，就会体现在 K 的数值里。
+    const Eigen::Matrix<double, VehicleEskf3D::kErrorStateDim, MeasurementDim> kalman_gain =
+        P * H.transpose() * solver.solve(
+            Eigen::Matrix<double, MeasurementDim, MeasurementDim>::Identity()
+        );
+
+    *dx_out = kalman_gain * innovation;
+
+    // Joseph 形式协方差更新：
+    //   P = (I - K H) P (I - K H)' + K R K'
+    //
+    // 这里故意不用更短的：
+    //   P = (I - K H) P
+    //
+    // 因为 Joseph 形式数值稳定性更好，更适合当前这种还在迭代期的工程实现。
+    const VehicleEskf3D::ErrorMatrix identity =
+        VehicleEskf3D::ErrorMatrix::Identity();
+    const VehicleEskf3D::ErrorMatrix correction = identity - kalman_gain * H;
+    *covariance =
+        correction * P * correction.transpose() +
+        kalman_gain * R * kalman_gain.transpose();
+
+    if (nis_out != nullptr) {
+        *nis_out = nis;
+    }
+    return true;
+}
+
+template <int MeasurementDim>
+bool RunKalmanUpdateWithSeparateGateNoise(
+    const Eigen::Matrix<double, MeasurementDim, 1>& innovation,
+    const Eigen::Matrix<double, MeasurementDim, VehicleEskf3D::kErrorStateDim>& H,
+    const Eigen::Matrix<double, MeasurementDim, MeasurementDim>& R_gate,
+    const Eigen::Matrix<double, MeasurementDim, MeasurementDim>& R_update,
+    double nis_gate,
+    VehicleEskf3D::ErrorMatrix* covariance,
+    VehicleEskf3D::ErrorVector* dx_out,
+    double* nis_out
+) {
+    const auto& P = *covariance;
+
+    // 单独门控协方差：
+    //   S_gate = HPH' + R_gate
+    //
+    // 这条路径专门用于“恢复软启动”这种场景：
+    // - 门控时仍按正常体检标准判断这帧是不是离谱
+    // - 一旦通过，再用更保守的 R_update 去减小更新力度
+    const Eigen::Matrix<double, MeasurementDim, MeasurementDim> gate_innovation_covariance =
+        H * P * H.transpose() + R_gate;
+
+    const Eigen::LDLT<Eigen::Matrix<double, MeasurementDim, MeasurementDim>> gate_solver(
+        gate_innovation_covariance
+    );
+    if (gate_solver.info() != Eigen::Success) {
+        return false;
+    }
+
+    const Eigen::Matrix<double, MeasurementDim, 1> weighted_innovation =
+        gate_solver.solve(innovation);
+    const double nis = innovation.dot(weighted_innovation);
+    if (nis > nis_gate) {
+        if (nis_out != nullptr) {
+            *nis_out = nis;
+        }
+        return false;
+    }
+
+    // 真正更新时再用放大的 R_update：
+    //   S_update = HPH' + R_update
+    //
+    // 大白话：
+    // - 先照常做“能不能进门”的判断
+    // - 过门之后，再决定“进门后给它多大话语权”
+    const Eigen::Matrix<double, MeasurementDim, MeasurementDim> update_innovation_covariance =
+        H * P * H.transpose() + R_update;
+    const Eigen::LDLT<Eigen::Matrix<double, MeasurementDim, MeasurementDim>> update_solver(
+        update_innovation_covariance
+    );
+    if (update_solver.info() != Eigen::Success) {
+        return false;
+    }
+
+    const Eigen::Matrix<double, VehicleEskf3D::kErrorStateDim, MeasurementDim> kalman_gain =
+        P * H.transpose() * update_solver.solve(
+            Eigen::Matrix<double, MeasurementDim, MeasurementDim>::Identity()
+        );
+
+    *dx_out = kalman_gain * innovation;
+
+    const VehicleEskf3D::ErrorMatrix identity =
+        VehicleEskf3D::ErrorMatrix::Identity();
+    const VehicleEskf3D::ErrorMatrix correction = identity - kalman_gain * H;
+    *covariance =
+        correction * P * correction.transpose() +
+        kalman_gain * R_update * kalman_gain.transpose();
+
+    if (nis_out != nullptr) {
+        *nis_out = nis;
+    }
+    return true;
+}
+
+}  // namespace
+
+VehicleEskf3D::VehicleEskf3D(VehicleEskf3DConfig config)
+    : config_(config)
+    , imu_to_vehicle_rotation_(ImuToVehicleRotationMatrix(config_))
+    , vehicle_ref_to_imu_lever_arm_m_(
+          config_.vehicle_ref_to_imu_x_m,
+          config_.vehicle_ref_to_imu_y_m,
+          config_.vehicle_ref_to_imu_z_m
+      ) {
+    Reset();
+}
+
+void VehicleEskf3D::Reset() {
+    state_ = {};
+    state_.odo_scale = config_.initial_odo_scale;
+    state_.gyro_bias_radps.z = config_.initial_gyro_bias_z_radps;
+    body_forward_speed_mps_ = 0.0;
+    body_lateral_speed_mps_ = 0.0;
+    body_vertical_speed_mps_ = 0.0;
+    last_body_angular_rate_radps_.setZero();
+    gnss_outage_active_ = false;
+    gnss_outage_start_timestamp_ms_ = 0;
+    last_effective_gnss_timestamp_ms_ = 0;
+    last_nhc_attempt_timestamp_ms_ = 0;
+    ResetGnssReacquisitionCounters();
+    ResetGnssRecoveryWarmupState();
+    ResetCovariance();
+}
+
+void VehicleEskf3D::Initialize(const core::NominalState3D& initial_state) {
+    state_ = initial_state;
+    state_.q_nb = NormalizeQuaternion(state_.q_nb);
+    state_.initialized = true;
+    if (state_.odo_scale == 0.0) {
+        state_.odo_scale = config_.initial_odo_scale;
+    }
+    SyncBodyVelocityFromNominal();
+    last_body_angular_rate_radps_.setZero();
+    gnss_outage_active_ = false;
+    gnss_outage_start_timestamp_ms_ = 0;
+    last_effective_gnss_timestamp_ms_ = state_.timestamp_ms;
+    last_nhc_attempt_timestamp_ms_ = 0;
+    ResetGnssReacquisitionCounters();
+    ResetGnssRecoveryWarmupState();
+    ResetCovariance();
+}
+
+void VehicleEskf3D::SetCovariance(const ErrorMatrix& covariance) {
+    covariance_ = covariance;
+}
+
+void VehicleEskf3D::SetGnssAvailability(bool available, std::int64_t timestamp_ms) {
+    if (available) {
+        ClearGnssOutage(timestamp_ms);
+        return;
+    }
+
+    MarkGnssOutageStart(timestamp_ms);
+}
+
+core::ReplayStepResult VehicleEskf3D::Predict(const core::ImuSample& imu_sample) {
+    core::ReplayStepResult result{};
+    result.event_kind = core::ReplayEventKind::kImu;
+    result.event_timestamp_ms = imu_sample.timestamp_ms;
+    result.state = state_;
+
+    if (!imu_sample.valid) {
+        result.note = "skip imu prediction: invalid sample";
+        FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
+    }
+
+    // 从这里开始，滤波器内部一律只使用“已经补偿固定安装关系后的车体系 IMU”。
+    // 这样可以保证：
+    // 1. 首帧 tilt 初始化
+    // 2. 正常姿态传播
+    // 3. 静止检测与 ZARU
+    // 都建立在同一套车体系口径上。
+    const core::ImuSample imu_body_sample = TransformImuSampleToVehicleFrame(imu_sample);
+    result.debug.imu_body_gyro_radps = imu_body_sample.gyro_radps;
+    result.debug.imu_body_accel_mps2 = imu_body_sample.accel_mps2;
+    last_body_angular_rate_radps_ = CorrectedBodyAngularRateRadps(imu_body_sample);
+
+    if (!state_.initialized) {
+        state_.timestamp_ms = imu_sample.timestamp_ms;
+        if (config_.enable_full_3d_nominal_attitude) {
+            state_.q_nb = QuaternionFromAccelAndYaw(imu_body_sample.accel_mps2, 0.0);
+        } else {
+            state_.q_nb = QuaternionFromYaw(0.0);
+        }
+        state_.initialized = true;
+        ResetCovariance();
+        result.state = state_;
+        result.note = config_.enable_full_3d_nominal_attitude
+            ? "bootstrap state from first imu sample with tilt alignment"
+            : "bootstrap state from first imu sample";
+        FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
+    }
+
+    const std::int64_t dt_ms = imu_sample.timestamp_ms - state_.timestamp_ms;
+    if (dt_ms <= 0) {
+        result.note = "skip imu prediction: non-positive dt";
+        FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
+    }
+
+    const double dt_s = std::min(
+        static_cast<double>(dt_ms) * 1e-3,
+        config_.max_prediction_dt_s
+    );
+
+    const double lateral_decay =
+        config_.lateral_velocity_decay_time_constant_s > 0.0
+            ? std::exp(-dt_s / config_.lateral_velocity_decay_time_constant_s)
+            : 1.0;
+    const double vertical_decay =
+        config_.vertical_velocity_decay_time_constant_s > 0.0
+            ? std::exp(-dt_s / config_.vertical_velocity_decay_time_constant_s)
+            : 1.0;
+
+    if (config_.enable_full_3d_nominal_attitude) {
+        if (config_.enable_xy_gyro_tilt_propagation) {
+            const Vector3d gyro_body_radps =
+                ToEigen(imu_body_sample.gyro_radps) - ToEigen(state_.gyro_bias_radps);
+            state_.q_nb = IntegrateQuaternion(state_.q_nb, gyro_body_radps, dt_s);
+        } else {
+            // 只传播 yaw，保留当前 tilt。
+            //
+            // 这相当于一个更保守的 3D nominal：
+            // 1. q_nb 仍然完整保留 roll/pitch/yaw
+            // 2. wheel / GNSS / 车体系速度映射仍然可以使用 3D 旋转
+            // 3. 但 roll/pitch 不再被低成本 gyro x/y 自由积分拖着跑
+            //
+            // 对当前 land-vehicle + low-cost MEMS 场景，
+            // 这是比“完整 3D gyro 积分”更稳定的工程折中。
+            const double yaw_rad = NormalizeAngle(
+                YawFromQuaternion(state_.q_nb) +
+                (imu_body_sample.gyro_radps.z - state_.gyro_bias_radps.z) * dt_s
+            );
+            state_.q_nb = ReplaceYawPreserveTilt(state_.q_nb, yaw_rad);
+        }
+
+        if (config_.enable_tilt_leveling &&
+            config_.tilt_leveling_time_constant_s > 0.0) {
+            const double accel_abs_error =
+                std::abs(Norm(imu_body_sample.accel_mps2) - config_.gravity_mps2);
+            const double gyro_abs_radps = Norm(imu_body_sample.gyro_radps);
+            result.debug.tilt_leveling.accel_abs_error_mps2 = accel_abs_error;
+            result.debug.tilt_leveling.gyro_abs_radps = gyro_abs_radps;
+            if (accel_abs_error <= config_.tilt_leveling_accel_abs_error_mps2 &&
+                gyro_abs_radps <= config_.tilt_leveling_gyro_abs_threshold_radps) {
+                result.debug.tilt_leveling.candidate = true;
+                const double alpha =
+                    1.0 - std::exp(-dt_s / config_.tilt_leveling_time_constant_s);
+                state_.q_nb = BlendTiltFromAccel(state_.q_nb, imu_body_sample.accel_mps2, alpha);
+                result.debug.tilt_leveling.applied = true;
+            }
+        }
+    } else {
+        const double yaw_rad = NormalizeAngle(
+            YawFromQuaternion(state_.q_nb) +
+            (imu_body_sample.gyro_radps.z - state_.gyro_bias_radps.z) * dt_s
+        );
+        state_.q_nb = QuaternionFromYaw(yaw_rad);
+    }
+
+    // 当前这一步不直接做“全 IMU 加速度积分”，而是显式维护一份车体系速度缓存：
+    // 1. 前向速度主要由轮速/GNSS 速度更新提供
+    // 2. 侧向和竖向速度允许短时存在，但会按时间常数自然衰减
+    // 3. 每个 IMU tick 只负责更新 yaw，并把 body velocity 重新映射到导航系
+    //
+    // 这样做的工程意义是：
+    // 1. 不再每次从导航系速度反推 body velocity，避免传播口径来回抖动
+    // 2. NHC、轮速、GNSS 速度可以共享同一套 body velocity 内部表述
+    // 3. 仍然避免了低成本加速度双积分带来的快速发散
+    body_lateral_speed_mps_ *= lateral_decay;
+    body_vertical_speed_mps_ *= vertical_decay;
+    SyncNominalVelocityFromBody();
+    state_.position_ned_m.x += state_.velocity_ned_mps.x * dt_s;
+    state_.position_ned_m.y += state_.velocity_ned_mps.y * dt_s;
+    state_.position_ned_m.z += state_.velocity_ned_mps.z * dt_s;
+    state_.timestamp_ms = imu_sample.timestamp_ms;
+
+    PropagateCovariance(dt_s);
+
+    result.state = state_;
+    result.flags.imu_propagated = true;
+    if (config_.enable_full_3d_nominal_attitude) {
+        result.note = config_.enable_xy_gyro_tilt_propagation
+            ? "3D body-velocity nominal propagation with full gyro tilt propagation"
+            : "3D body-velocity nominal propagation with yaw-only tilt hold";
+    } else {
+        result.note = "yaw-only nominal propagation with explicit body-speed cache";
+    }
+    FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
+    return result;
+}
+
+core::ReplayStepResult VehicleEskf3D::UpdateWheelSpeed(const core::WheelSpeedSample& wheel_sample) {
+    core::ReplayStepResult result{};
+    result.event_kind = core::ReplayEventKind::kWheelSpeed;
+    result.event_timestamp_ms = wheel_sample.timestamp_ms;
+    result.state = state_;
+    result.debug.wheel_speed.attempted = true;
+    result.debug.wheel_speed.gate = config_.wheel_speed_nis_gate;
+
+    if (!wheel_sample.valid) {
+        result.note = "skip wheel update: invalid sample";
+        FinalizeDebugRecord(&result, wheel_sample.timestamp_ms, core::ReplayEventKind::kWheelSpeed);
+        return result;
+    }
+
+    if (std::abs(wheel_sample.speed_mps) > config_.wheel_reject_speed_mps) {
+        result.flags.measurement_rejected = true;
+        result.debug.wheel_speed.measured = wheel_sample.speed_mps;
+        result.note = "reject wheel update: speed exceeds sanity threshold";
+        FinalizeDebugRecord(&result, wheel_sample.timestamp_ms, core::ReplayEventKind::kWheelSpeed);
+        return result;
+    }
+
+    if (!state_.initialized) {
+        body_forward_speed_mps_ = wheel_sample.speed_mps * state_.odo_scale;
+        result.state = state_;
+        result.flags.wheel_applied = true;
+        result.debug.wheel_speed.accepted = true;
+        result.debug.wheel_speed.measured = body_forward_speed_mps_;
+        result.debug.wheel_speed.predicted = body_forward_speed_mps_;
+        result.debug.wheel_speed.innovation = 0.0;
+        result.note = "cache wheel speed before state initialization";
+        FinalizeDebugRecord(&result, wheel_sample.timestamp_ms, core::ReplayEventKind::kWheelSpeed);
+        return result;
+    }
+
+    const Vector3d velocity = ToEigen(state_.velocity_ned_mps);
+
+    // 轮速量测模型：
+    //   z = 0
+    //   h(x) = v_body.x - wheel_speed_raw * s_odo
+    //
+    // 这样写的原因是：
+    //   1. 状态里已经包含 odo 比例因子 s_odo
+    //   2. 我们希望残差同时对“导航速度”和“比例因子误差”可见
+    //
+    // 对应残差：
+    //   innovation = z - h(x) = wheel_speed_raw * s_odo - v_forward_body_ref
+    //
+    // 注意这里的前向速度不是“IMU/手机所在点”的前向速度，
+    // 而是经过 lever-arm 近似补偿后的“车辆约束参考点前向速度”。
+    // 这样 wheel / NHC 才能和支架安装场景更一致。
+    const Vector3d body_velocity_at_imu{
+        body_forward_speed_mps_,
+        body_lateral_speed_mps_,
+        body_vertical_speed_mps_,
+    };
+    const Vector3d body_velocity_at_vehicle_ref = VehicleReferenceVelocityFromImuPoint(
+        body_velocity_at_imu,
+        last_body_angular_rate_radps_
+    );
+    const double predicted_forward_speed = body_velocity_at_vehicle_ref.x();
+    const double scaled_wheel_speed = wheel_sample.speed_mps * state_.odo_scale;
+    const double innovation = scaled_wheel_speed - predicted_forward_speed;
+
+    result.debug.wheel_speed.measured = scaled_wheel_speed;
+    result.debug.wheel_speed.predicted = predicted_forward_speed;
+    result.debug.wheel_speed.innovation = innovation;
+
+    RowVectorState H = RowVectorState::Zero();
+
+    if (config_.enable_full_3d_nominal_attitude) {
+        const Matrix3d c_bn = RotationMatrixFromQuaternion(state_.q_nb).transpose();
+        const Vector3d body_velocity_at_imu_from_state = c_bn * velocity;
+        const Matrix3d body_velocity_skew =
+            SkewSymmetricMatrix(body_velocity_at_imu_from_state);
+
+        // d(v_body)/d(dv_ned) = C_bn
+        //
+        // 所以前向速度对导航系速度误差的 Jacobian，
+        // 就是 C_bn 的第一行。
+        H.block<1, 3>(0, kVelN) = c_bn.row(0);
+
+        // d(v_body)/d(dtheta) = skew(v_body)
+        //
+        // 直观理解：
+        //   速度向量在车体系里的三个分量，会随着姿态误差发生“分量之间的串动”。
+        // 这里取 skew(v_body) 的第一行，表示前向速度对姿态误差的敏感度。
+        H.block<1, 3>(0, kThetaX) = body_velocity_skew.row(0);
+
+        // lever-arm 修正项：
+        //   v_ref = v_imu - omega x r
+        //         = v_imu - (gyro_meas - b_g) x r
+        //
+        // 所以对陀螺 bias 的 Jacobian 是：
+        //   d(v_ref)/d(b_g) = -skew(r)
+        //
+        // 大白话：
+        // - 如果设备离车辆参考点有偏移
+        // - 那么“转弯角速度”和“参考点速度”之间就天然耦合
+        // - 这条 Jacobian 是让滤波器看见这种耦合，而不是把它全当噪声
+        H.block<1, 3>(0, kBiasGx) = LeverArmBiasJacobian().row(0);
+    } else {
+        const double yaw_rad = YawFromQuaternion(state_.q_nb);
+        const double cos_yaw = std::cos(yaw_rad);
+        const double sin_yaw = std::sin(yaw_rad);
+
+        // yaw-only nominal 时，前向速度只对平面速度和 yaw 误差敏感。
+        H(0, kVelN) = cos_yaw;
+        H(0, kVelE) = sin_yaw;
+        H(0, kThetaZ) = -sin_yaw * velocity.x() + cos_yaw * velocity.y();
+    }
+
+    // d(-wheel_speed_raw * s_odo)/d(ds_odo) = -wheel_speed_raw
+    //
+    // 这项把轮速尺度误差显式放进 Jacobian，
+    // 让滤波器可以在长期融合里逐步修正 odo_scale。
+    H(0, kOdoScale) = -wheel_sample.speed_mps;
+
+    Eigen::Matrix<double, 1, 1> R;
+    R(0, 0) = config_.wheel_speed_std_mps * config_.wheel_speed_std_mps;
+
+    ErrorVector dx = ErrorVector::Zero();
+    double nis = 0.0;
+    const bool accepted = RunKalmanUpdate<1>(
+        Eigen::Matrix<double, 1, 1>::Constant(innovation),
+        H,
+        R,
+        config_.wheel_speed_nis_gate,
+        &covariance_,
+        &dx,
+        &nis
+    );
+
+    if (!accepted) {
+        result.state = state_;
+        result.flags.measurement_rejected = true;
+        result.debug.wheel_speed.nis = nis;
+        result.note = "reject wheel update: NIS gate failed (" + FormatNis(nis) + ")";
+        FinalizeDebugRecord(&result, wheel_sample.timestamp_ms, core::ReplayEventKind::kWheelSpeed);
+        return result;
+    }
+
+    // 对当前 land-vehicle 模型来说，轮速本质上是“车体系前向速度”观测。
+    //
+    // 因此这里做一个明确的工程约束：
+    // 1. 轮速更新可以继续修正 yaw / odo_scale / 相关误差协方差
+    // 2. 但不让它直接改写当前缓存的 lateral / vertical body speed
+    //
+    // 原因是前面的真实日志已经暴露出一个很典型的问题：
+    // 同样是一条前向轮速量测，如果把 ApplyErrorCorrection() 后反算出来的
+    // body velocity 全量照单收下，就可能把本来很小的横向/竖向速度
+    // 在单次 wheel update 后突然放大到不合理量级。
+    //
+    // 对地面车辆来说，这种“前向量测把 v_lat / v_vert 也一起大改掉”的行为
+    // 通常不是我们想要的观测效果。
+    const double preserved_lateral_speed_mps = body_lateral_speed_mps_;
+    const double preserved_vertical_speed_mps = body_vertical_speed_mps_;
+
+    ApplyErrorCorrection(dx);
+    const Vector3d lever_arm_correction =
+        SkewSymmetricMatrix(last_body_angular_rate_radps_) * vehicle_ref_to_imu_lever_arm_m_;
+    body_forward_speed_mps_ =
+        wheel_sample.speed_mps * state_.odo_scale + lever_arm_correction.x();
+    body_lateral_speed_mps_ = preserved_lateral_speed_mps;
+    body_vertical_speed_mps_ = preserved_vertical_speed_mps;
+    SyncNominalVelocityFromBody();
+    result.state = state_;
+    result.flags.wheel_applied = true;
+    result.debug.wheel_speed.accepted = true;
+    result.debug.wheel_speed.nis = nis;
+    result.note = "apply wheel forward-speed Kalman update";
+    if (config_.enable_vehicle_reference_lever_arm_compensation &&
+        vehicle_ref_to_imu_lever_arm_m_.norm() > 1e-6) {
+        result.note += " | lever-arm compensated vehicle reference forward speed";
+    }
+    FinalizeDebugRecord(&result, wheel_sample.timestamp_ms, core::ReplayEventKind::kWheelSpeed);
+    return result;
+}
+
+core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
+    std::int64_t timestamp_ms,
+    const core::WheelSpeedSample& wheel_sample,
+    const core::ImuSample& imu_sample
+) {
+    core::ReplayStepResult result{};
+    result.event_kind = core::ReplayEventKind::kImu;
+    result.event_timestamp_ms = timestamp_ms;
+    result.state = state_;
+
+    if (!state_.initialized || !wheel_sample.valid || !imu_sample.valid) {
+        result.note = "skip NHC update: uninitialized state or invalid wheel/imu sample";
+        FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
+    }
+
+    // NHC 的动态可信度要基于“补偿到车体系后的 IMU”来判断。
+    // 否则安装角没补偿时，原始 IMU 某一轴的转速/加速度并不能代表真实车体转弯和横向动态。
+    const core::ImuSample imu_body_sample = TransformImuSampleToVehicleFrame(imu_sample);
+    const Vector3d body_angular_rate_radps = CorrectedBodyAngularRateRadps(imu_body_sample);
+    const Vector3d body_velocity_at_imu{
+        body_forward_speed_mps_,
+        body_lateral_speed_mps_,
+        body_vertical_speed_mps_,
+    };
+    const Vector3d body_velocity_at_vehicle_ref = VehicleReferenceVelocityFromImuPoint(
+        body_velocity_at_imu,
+        body_angular_rate_radps
+    );
+
+    const double effective_speed_mps = std::max(
+        std::abs(body_velocity_at_vehicle_ref.x()),
+        std::abs(wheel_sample.speed_mps * state_.odo_scale)
+    );
+    if (effective_speed_mps < config_.nhc_min_speed_mps) {
+        result.note = "skip NHC update: speed below activation threshold";
+        FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
+    }
+
+    if (config_.nhc_min_update_interval_s > 0.0 &&
+        last_nhc_attempt_timestamp_ms_ > 0) {
+        const double since_last_attempt_s =
+            static_cast<double>(timestamp_ms - last_nhc_attempt_timestamp_ms_) * 1e-3;
+        if (since_last_attempt_s < config_.nhc_min_update_interval_s) {
+            result.note = "skip NHC update: waiting for min update interval";
+            FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
+            return result;
+        }
+    }
+
+    result.debug.nhc_velocity.attempted = true;
+    result.debug.nhc_velocity.gate = config_.nhc_nis_gate;
+    last_nhc_attempt_timestamp_ms_ = timestamp_ms;
+
+    if (config_.enable_nhc_motion_gate) {
+        const double abs_yaw_rate_radps = std::abs(imu_body_sample.gyro_radps.z);
+        const double abs_lateral_accel_mps2 = std::abs(imu_body_sample.accel_mps2.y);
+
+        if (abs_yaw_rate_radps > config_.nhc_motion_gate_max_gyro_z_radps ||
+            abs_lateral_accel_mps2 > config_.nhc_motion_gate_max_lateral_accel_mps2) {
+            result.note =
+                "skip NHC update: high-dynamic motion gate "
+                "(|gyro_z|=" + FormatFixed(abs_yaw_rate_radps, 3) +
+                " rad/s, |a_lat|=" + FormatFixed(abs_lateral_accel_mps2, 3) + " m/s^2)";
+            FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
+            return result;
+        }
+    }
+
+    if (config_.enable_nhc_outage_aware_gate && gnss_outage_active_) {
+        const double outage_age_s = CurrentGnssOutageDurationS(timestamp_ms);
+        if (outage_age_s < config_.nhc_outage_initial_hold_s) {
+            result.note =
+                "skip NHC update: outage-aware initial hold (" +
+                FormatFixed(outage_age_s, 2) + " s)";
+            FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
+            return result;
+        }
+    }
+
+    const double predicted_lateral_speed = body_velocity_at_vehicle_ref.y();
+    const double predicted_vertical_speed = body_velocity_at_vehicle_ref.z();
+    const double predicted_forward_speed = body_velocity_at_vehicle_ref.x();
+
+    Eigen::Matrix<double, 2, 1> innovation;
+    innovation << -predicted_lateral_speed, -predicted_vertical_speed;
+
+    result.debug.nhc_velocity.measured = core::Vector3{};
+    result.debug.nhc_velocity.predicted = core::Vector3{
+        predicted_lateral_speed,
+        predicted_vertical_speed,
+        0.0,
+    };
+    result.debug.nhc_velocity.innovation = core::Vector3{
+        innovation(0),
+        innovation(1),
+        0.0,
+    };
+
+    Eigen::Matrix<double, 2, kErrorStateDim> H =
+        Eigen::Matrix<double, 2, kErrorStateDim>::Zero();
+
+    if (config_.enable_full_3d_nominal_attitude) {
+        const Matrix3d c_bn = RotationMatrixFromQuaternion(state_.q_nb).transpose();
+        const Vector3d body_velocity_at_imu_from_state =
+            c_bn * ToEigen(state_.velocity_ned_mps);
+        const Matrix3d body_velocity_skew =
+            SkewSymmetricMatrix(body_velocity_at_imu_from_state);
+
+        // NHC 横向 / 竖向速度量测：
+        //   z = [0, 0]
+        //   h(x) = [v_body.y, v_body.z]
+        //
+        // 对导航系速度误差的 Jacobian，就是 C_bn 的第 2/3 行；
+        // 对姿态误差的 Jacobian，就是 skew(v_body) 的第 2/3 行。
+        H.block<2, 3>(0, kVelN) = c_bn.block<2, 3>(1, 0);
+        H.block<2, 3>(0, kBiasGx) = LeverArmBiasJacobian().block<2, 3>(1, 0);
+
+        if (config_.enable_xy_gyro_tilt_propagation) {
+            H.block<2, 3>(0, kThetaX) = body_velocity_skew.block<2, 3>(1, 0);
+        } else {
+            // 当前主线虽然 nominal 里保留了 3D quaternion，
+            // 但 roll / pitch 并没有走连续 gyro 传播，而是“yaw-only tilt hold”。
+            //
+            // 这时如果还让 NHC 去修 dtheta_x / dtheta_y，
+            // 就会把本来没有被良好传播和建模的 tilt 慢慢推坏。
+            // 真实日志里出现的超大 body vertical / lateral speed，
+            // 最终就收敛到了这个问题上。
+            //
+            // 因此在当前工作模式下，NHC 只允许通过 lateral velocity 继续修 yaw，
+            // 不再直接碰 roll / pitch。
+            H(0, kThetaZ) = body_velocity_skew(1, 2);
+        }
+    } else {
+        const double yaw_rad = YawFromQuaternion(state_.q_nb);
+        const double cos_yaw = std::cos(yaw_rad);
+        const double sin_yaw = std::sin(yaw_rad);
+
+        H(0, kVelN) = -sin_yaw;
+        H(0, kVelE) = cos_yaw;
+        H(0, kThetaZ) = -predicted_forward_speed;
+        H(1, kVelD) = 1.0;
+    }
+
+    double nhc_noise_scale = 1.0;
+    if (config_.enable_nhc_adaptive_noise) {
+        const double gyro_ref =
+            std::max(config_.nhc_adaptive_gyro_z_ref_radps, 1e-6);
+        const double lateral_accel_ref =
+            std::max(config_.nhc_adaptive_lateral_accel_ref_mps2, 1e-6);
+
+        const double yaw_rate_ratio =
+            std::abs(imu_body_sample.gyro_radps.z) / gyro_ref;
+        const double lateral_accel_ratio =
+            std::abs(imu_body_sample.accel_mps2.y) / lateral_accel_ref;
+
+        // 自适应放大因子：
+        //   scale = sqrt(1 + r_gz^2 + r_ay^2)
+        //
+        // 含义很直接：
+        // - 直行、低动态时，ratio 很小，scale 接近 1
+        // - 转弯率大、横向加速度大时，scale 自动上升
+        // - 这样 NHC 仍可用，但不再像直线工况那样过硬
+        nhc_noise_scale = std::sqrt(
+            1.0 +
+            yaw_rate_ratio * yaw_rate_ratio +
+            lateral_accel_ratio * lateral_accel_ratio
+        );
+        nhc_noise_scale = std::clamp(
+            nhc_noise_scale,
+            1.0,
+            std::max(1.0, config_.nhc_adaptive_noise_scale_max)
+        );
+    }
+
+    double lateral_noise_scale = nhc_noise_scale;
+    double vertical_noise_scale = nhc_noise_scale;
+
+    if (config_.enable_nhc_relax_lateral_when_gnss_available && !gnss_outage_active_) {
+        lateral_noise_scale *= std::max(
+            1.0,
+            config_.nhc_lateral_noise_scale_when_gnss_available
+        );
+    }
+
+    if (config_.enable_nhc_outage_aware_gate && gnss_outage_active_) {
+        const double outage_age_s = CurrentGnssOutageDurationS(timestamp_ms);
+        const double ramp_s = std::max(config_.nhc_outage_noise_ramp_s, 1e-6);
+        const double hold_s = std::max(config_.nhc_outage_initial_hold_s, 0.0);
+        const double ramp_progress =
+            std::clamp((outage_age_s - hold_s) / ramp_s, 0.0, 1.0);
+        const double outage_scale =
+            1.0 +
+            (std::max(1.0, config_.nhc_outage_initial_noise_scale) - 1.0) *
+            (1.0 - ramp_progress);
+        // outage-aware 只额外放松 lateral，不额外放松 vertical。
+        //
+        // 这样做的原因很务实：
+        // - vertical 约束通常比较“便宜”，对姿态副作用小
+        // - lateral 约束更容易经由 yaw 耦合影响短时轨迹
+        lateral_noise_scale *= outage_scale;
+    }
+
+    Eigen::Matrix<double, 2, 2> R = Eigen::Matrix<double, 2, 2>::Zero();
+    const double lateral_std_mps =
+        config_.nhc_lateral_velocity_std_mps * lateral_noise_scale;
+    const double vertical_std_mps =
+        config_.nhc_vertical_velocity_std_mps * vertical_noise_scale;
+    R(0, 0) = lateral_std_mps * lateral_std_mps;
+    R(1, 1) = vertical_std_mps * vertical_std_mps;
+
+    // 这里要特别处理当前的 yaw-only tilt hold 模式。
+    //
+    // 技术判断：
+    // 1. 前面虽然已经把 H 改成“只让 NHC 直接修 yaw，不直接修 roll/pitch”
+    // 2. 但只改 H 还不够，因为 Kalman 增益 K = P H' S^-1
+    // 3. 如果协方差 P 里仍然存在“theta_x/theta_y 和其它状态”的交叉项，
+    //    NHC 仍然会顺着这些交叉项，把 innovation 间接传到 roll/pitch
+    //
+    // 大白话：
+    // - 量测矩阵 H 只是不让 NHC 从正门进 tilt
+    // - 协方差交叉项却还可能让它从侧门钻进去
+    //
+    // 因此在“3D nominal + yaw-only tilt hold”这个工作模式下，
+    // 我们对 NHC 再加一层工程保护：
+    // - 临时把 P 中和 dtheta_x / dtheta_y 相连的行列清零
+    // - 让这次 NHC 更新完全碰不到 roll/pitch
+    //
+    // 这样做的目标非常务实：
+    // 当前 roll/pitch 既没有连续 xy gyro 传播，
+    // 也没有稳定可信的在线 tilt 观测链路，
+    // 那就不该允许 NHC 通过协方差耦合去“偷偷改 tilt”。
+    ErrorMatrix covariance_for_update = covariance_;
+    if (config_.enable_full_3d_nominal_attitude &&
+        !config_.enable_xy_gyro_tilt_propagation) {
+        covariance_for_update.row(kThetaX).setZero();
+        covariance_for_update.col(kThetaX).setZero();
+        covariance_for_update.row(kThetaY).setZero();
+        covariance_for_update.col(kThetaY).setZero();
+
+        // 保留 roll/pitch 自己当前的方差，只切断这次 NHC 更新与其它状态的耦合。
+        // 这样不会把“tilt 本身有多不确定”这个事实抹掉，
+        // 只是明确声明：这条 NHC 量测这次不负责修 tilt。
+        covariance_for_update(kThetaX, kThetaX) = covariance_(kThetaX, kThetaX);
+        covariance_for_update(kThetaY, kThetaY) = covariance_(kThetaY, kThetaY);
+    }
+
+    ErrorVector dx = ErrorVector::Zero();
+    double nis = 0.0;
+    const bool accepted = RunKalmanUpdate<2>(
+        innovation,
+        H,
+        R,
+        config_.nhc_nis_gate,
+        &covariance_for_update,
+        &dx,
+        &nis
+    );
+
+    result.debug.nhc_velocity.nis = nis;
+    if (!accepted) {
+        result.flags.measurement_rejected = true;
+        result.note = "reject NHC update: NIS gate failed (" + FormatNis(nis) + ")";
+        if (lateral_noise_scale > 1.05 || vertical_noise_scale > 1.05) {
+            result.note +=
+                " | NHC noise scale lat x" + FormatFixed(lateral_noise_scale, 2) +
+                ", vert x" + FormatFixed(vertical_noise_scale, 2);
+        }
+        FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
+    }
+
+    covariance_ = covariance_for_update;
+    ApplyErrorCorrection(dx);
+
+    result.state = state_;
+    result.flags.nhc_applied = true;
+    result.debug.nhc_velocity.accepted = true;
+    result.note = "apply throttled NHC lateral/vertical velocity constraint";
+    if (lateral_noise_scale > 1.05 || vertical_noise_scale > 1.05) {
+        result.note +=
+            " | NHC noise scale lat x" + FormatFixed(lateral_noise_scale, 2) +
+            ", vert x" + FormatFixed(vertical_noise_scale, 2);
+    }
+    if (config_.enable_vehicle_reference_lever_arm_compensation &&
+        vehicle_ref_to_imu_lever_arm_m_.norm() > 1e-6) {
+        result.note += " | vehicle-reference lever-arm compensated";
+    }
+    FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
+    return result;
+}
+
+core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMeasurement& gnss) {
+    core::ReplayStepResult result{};
+    result.event_kind = core::ReplayEventKind::kGnssPosition;
+    result.event_timestamp_ms = gnss.timestamp_ms;
+    result.state = state_;
+
+    const auto append_note = [&result](const std::string& text) {
+        if (text.empty()) {
+            return;
+        }
+        if (result.note.empty()) {
+            result.note = text;
+        } else {
+            result.note += " | " + text;
+        }
+    };
+
+    const auto try_gnss_course_update = [&]() {
+        const double gnss_speed_mps = Norm(gnss.velocity_ned_mps);
+        if (!gnss.has_velocity ||
+            gnss_speed_mps < config_.gnss_course_update_speed_mps ||
+            gnss.hdop > config_.gnss_course_max_hdop) {
+            return;
+        }
+
+        // GNSS course 伪航向量测：
+        //   z_course = atan2(v_e_gnss, v_n_gnss)
+        //   h_course(x) = yaw
+        //
+        // 必须强调：
+        //   这里不是把 course over ground 当成“严格车头朝向真值”，
+        //   而是在车速足够高、GNSS 质量也过关时，把它当成一个保守的伪航向参考。
+        //
+        // 对当前车载实现来说，这条量测非常重要，
+        // 因为现阶段真正能直接约束 yaw 的在线观测并不多。
+        const double measured_course_rad = NormalizeAngle(
+            std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
+        );
+        const double predicted_yaw_rad = YawFromQuaternion(state_.q_nb);
+        const double innovation = NormalizeAngle(measured_course_rad - predicted_yaw_rad);
+
+        result.debug.gnss_course.attempted = true;
+        result.debug.gnss_course.measured = measured_course_rad;
+        result.debug.gnss_course.predicted = predicted_yaw_rad;
+        result.debug.gnss_course.innovation = innovation;
+        result.debug.gnss_course.gate = config_.gnss_course_nis_gate;
+
+        RowVectorState H_course = RowVectorState::Zero();
+        H_course(0, kThetaZ) = 1.0;
+
+        Eigen::Matrix<double, 1, 1> R_course;
+        R_course(0, 0) = config_.gnss_course_std_rad * config_.gnss_course_std_rad;
+
+        if (config_.enable_gnss_course_yaw_only_update) {
+            // 这条分支是当前主推荐实现：
+            // “GNSS course 只修 yaw，不直接去拉速度/位置/bias”。
+            //
+            // 为什么这么做：
+            // 1. course over ground 的物理含义更接近“方向参考”，不是完整状态真值
+            // 2. 当前真实日志已经证明，完整 Kalman 回灌会顺着姿态-速度协方差，
+            //    把 body lateral speed 拉出很大的单帧尖峰
+            // 3. 对车载短时隧道预测来说，我们更想要“稳稳地纠 yaw”，
+            //    而不是让一条方向量测去大幅改速度
+            //
+            // 因此这里采用一个更直观的 1 维 yaw-only 更新：
+            //   观测量: course
+            //   被修状态: dtheta_z / yaw
+            //   其它状态: 不直接改
+            //
+            // 这样虽然比“完整误差态联合回灌”更保守，
+            // 但语义更匹配这条量测，也更符合当前低成本车载工程目标。
+
+            const double prior_yaw_variance =
+                std::max(covariance_(kThetaZ, kThetaZ), 1e-9);
+            const double measurement_variance = R_course(0, 0);
+            const double innovation_variance =
+                std::max(prior_yaw_variance + measurement_variance, 1e-9);
+            const double nis_course = innovation * innovation / innovation_variance;
+
+            result.debug.gnss_course.nis = nis_course;
+            if (nis_course > config_.gnss_course_nis_gate) {
+                if (config_.enable_gnss_course_reject_yaw_inflation) {
+                    const double min_yaw_variance =
+                        config_.gnss_course_reject_inflate_min_yaw_std_rad *
+                        config_.gnss_course_reject_inflate_min_yaw_std_rad;
+                    covariance_(kThetaZ, kThetaZ) =
+                        std::max(covariance_(kThetaZ, kThetaZ), min_yaw_variance);
+                }
+                append_note(
+                    "reject gnss course pseudo-heading update by NIS (" +
+                    FormatNis(nis_course) + ")"
+                );
+                return;
+            }
+
+            // 标量 Kalman 增益：
+            //   K = P_yyaw / (P_yyaw + R)
+            //
+            // 它表达的是：
+            // - 如果当前 yaw 自己很不确定，就多信一点 course
+            // - 如果当前 yaw 已经比较自信，就少信一点 course
+            const double yaw_gain = prior_yaw_variance / innovation_variance;
+            const double yaw_correction = yaw_gain * innovation;
+
+            // 这里只改 yaw，保持 roll/pitch 不动。
+            const double corrected_yaw_rad =
+                NormalizeAngle(predicted_yaw_rad + yaw_correction);
+            state_.q_nb = ReplaceYawPreserveTilt(state_.q_nb, corrected_yaw_rad);
+
+            // yaw-only 协方差更新：
+            //
+            // 我们显式使用下面这个“只测到 yaw、只修 yaw”的误差传播关系：
+            //   e_theta_new = (1 - K) * e_theta - K * n
+            //   e_other_new = e_other
+            //
+            // 因此：
+            // 1. yaw 方差会下降
+            // 2. 其它状态方差保持不变
+            // 3. 其它状态和 yaw 的互协方差按 (1-K) 缩小
+            //
+            // 这样做的意义是：
+            // - 保留“这条量测让 yaw 更确定了”这个统计效果
+            // - 但又不让这条量测直接去改速度/位置
+            const double cross_scale = 1.0 - yaw_gain;
+            for (int state_index = 0; state_index < kErrorStateDim; ++state_index) {
+                if (state_index == kThetaZ) {
+                    continue;
+                }
+                covariance_(state_index, kThetaZ) *= cross_scale;
+                covariance_(kThetaZ, state_index) = covariance_(state_index, kThetaZ);
+            }
+            covariance_(kThetaZ, kThetaZ) =
+                cross_scale * cross_scale * prior_yaw_variance +
+                yaw_gain * yaw_gain * measurement_variance;
+
+            // 由于姿态改了，同一份 nominal velocity 对应的 body frame 分解也会变化。
+            // 因此要立刻把内部缓存的 body forward/lateral/vertical 速度重新同步一次。
+            SyncBodyVelocityFromNominal();
+
+            result.flags.gnss_course_applied = true;
+            result.debug.gnss_course.accepted = true;
+            append_note("apply gnss course pseudo-heading update (yaw-only)");
+            return;
+        }
+
+        ErrorVector dx_course = ErrorVector::Zero();
+        double nis_course = 0.0;
+        const bool course_accepted = RunKalmanUpdate<1>(
+            Eigen::Matrix<double, 1, 1>::Constant(innovation),
+            H_course,
+            R_course,
+            config_.gnss_course_nis_gate,
+            &covariance_,
+            &dx_course,
+            &nis_course
+        );
+
+        result.debug.gnss_course.nis = nis_course;
+        if (!course_accepted) {
+            if (config_.enable_gnss_course_reject_yaw_inflation) {
+                const double min_yaw_variance =
+                    config_.gnss_course_reject_inflate_min_yaw_std_rad *
+                    config_.gnss_course_reject_inflate_min_yaw_std_rad;
+
+                // 这里不直接用 GNSS course 硬改 yaw，
+                // 而是先把 dtheta_z 的协方差抬高到一个更现实的量级。
+                //
+                // 工程直觉：
+                //   当前 course 已经告诉我们“现有 yaw 很可能不对”，
+                //   但单帧又未必值得直接硬重置。
+                // 所以先让滤波器降低自信，给下一帧 course 更大的接入空间。
+                covariance_(kThetaZ, kThetaZ) =
+                    std::max(covariance_(kThetaZ, kThetaZ), min_yaw_variance);
+            }
+            append_note(
+                "reject gnss course pseudo-heading update by NIS (" +
+                FormatNis(nis_course) + ")"
+            );
+            return;
+        }
+
+        ApplyErrorCorrection(dx_course);
+        result.flags.gnss_course_applied = true;
+        result.debug.gnss_course.accepted = true;
+        append_note("apply gnss course pseudo-heading update");
+    };
+
+    if (!gnss.useful || !gnss.has_position) {
+        ResetGnssRecoveryWarmupState();
+        consecutive_gnss_reacquire_candidates_ = 0;
+        MarkGnssOutageStart(gnss.timestamp_ms);
+        result.flags.measurement_rejected = true;
+        result.note = "skip gnss position update: unusable fix";
+        FinalizeDebugRecord(&result, gnss.timestamp_ms, core::ReplayEventKind::kGnssPosition);
+        return result;
+    }
+
+    if (!state_.initialized) {
+        state_.position_ned_m = gnss.position_ned_m;
+        if (gnss.has_velocity) {
+            state_.velocity_ned_mps = gnss.velocity_ned_mps;
+            if (Norm(gnss.velocity_ned_mps) >= config_.gnss_course_init_speed_mps) {
+                state_.q_nb = ReplaceYawPreserveTilt(
+                    state_.q_nb,
+                    std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
+                );
+            }
+        }
+        state_.timestamp_ms = gnss.timestamp_ms;
+        state_.initialized = true;
+        SyncBodyVelocityFromNominal();
+        last_nhc_attempt_timestamp_ms_ = 0;
+        ResetGnssReacquisitionCounters();
+        last_gnss_fix_useful_ = true;
+        consecutive_gnss_recovery_stable_fixes_ =
+            IsGnssRecoveryStableFix(gnss) ? 1 : 0;
+        ClearGnssOutage(gnss.timestamp_ms);
+        ResetCovariance();
+        result.state = state_;
+        result.flags.gnss_position_applied = true;
+        result.note = "initialize state from first projected gnss fix";
+        FinalizeDebugRecord(&result, gnss.timestamp_ms, core::ReplayEventKind::kGnssPosition);
+        return result;
+    }
+
+    // GNSS 恢复预热计数：
+    // 1. 如果上一帧 GNSS 是无效的，而这一帧刚恢复 useful=true，
+    //    那就从 0 开始重新累计“连续稳定 fix 数”
+    // 2. 只有 HDOP / 卫星数达到基本要求时，才把它算作“稳定 fix”
+    // 3. 在连续稳定 fix 数还没达标前，先不让 GNSS 位置/速度真正进滤波器
+    //
+    // 大白话：
+    // - 隧道口第一帧 useful=true 不代表真的恢复稳了
+    // - 先让它连续过几次体检，再交给 KF
+    const bool recovered_from_unusable = !last_gnss_fix_useful_;
+    if (recovered_from_unusable) {
+        consecutive_gnss_recovery_stable_fixes_ = 0;
+    }
+    last_gnss_fix_useful_ = true;
+
+    if (IsGnssRecoveryStableFix(gnss)) {
+        ++consecutive_gnss_recovery_stable_fixes_;
+    } else {
+        consecutive_gnss_recovery_stable_fixes_ = 0;
+    }
+
+    const bool recovery_warmup_active =
+        config_.enable_gnss_recovery_warmup &&
+        consecutive_gnss_recovery_stable_fixes_ < config_.gnss_recovery_good_fix_count_threshold;
+
+    if (recovery_warmup_active) {
+        if (config_.enable_gnss_reacquisition && IsGnssReacquisitionCandidate(gnss)) {
+            ++consecutive_gnss_reacquire_candidates_;
+        } else {
+            consecutive_gnss_reacquire_candidates_ = 0;
+        }
+        MarkGnssOutageStart(gnss.timestamp_ms);
+
+        // 注意：恢复预热阶段不能放开 course 伪航向更新。
+        //
+        // 真实日志已经证明：
+        // 1. course 更新虽然量测维度只有 1 维
+        // 2. 但由于协方差里 yaw 和速度存在耦合，Kalman 增益可能顺带改到速度状态
+        // 3. 在长失锁后的大协方差窗口里，这个副作用会被显著放大
+        //
+        // 大白话：
+        // - 既然这一帧 GNSS 还在恢复预热，还不值得相信
+        // - 那就别让它先用 course 偷偷改 yaw 和速度
+        // - 等连续稳定帧数够了，再一起走正常 GNSS 更新
+
+        result.note =
+            "skip gnss position update: recovery warmup (" +
+            std::to_string(consecutive_gnss_recovery_stable_fixes_) +
+            "/" +
+            std::to_string(config_.gnss_recovery_good_fix_count_threshold) +
+            ", hdop=" +
+            FormatFixed(gnss.hdop, 3) +
+            ", sats=" +
+            std::to_string(gnss.satellites_used) +
+            ")";
+
+        if (state_.timestamp_ms < gnss.timestamp_ms) {
+            state_.timestamp_ms = gnss.timestamp_ms;
+        }
+        FinalizeDebugRecord(&result, gnss.timestamp_ms, core::ReplayEventKind::kGnssPosition);
+        return result;
+    }
+
+    // 恢复软启动阶段索引：
+    // - 0：还没到“真正放行”的阶段
+    // - 1：恢复预热刚结束后的第一帧正式放行 fix
+    // - 2：第二帧正式放行 fix
+    //
+    // 大白话：
+    // - 预热负责“先别进”
+    // - 软启动负责“开始进了，但先轻一点”
+    const int recovery_fix_index_after_warmup = RecoveryAcceptedFixIndexAfterWarmup(
+        consecutive_gnss_recovery_stable_fixes_,
+        config_.gnss_recovery_good_fix_count_threshold
+    );
+
+    const bool recovery_soft_start_position_active =
+        config_.enable_gnss_recovery_soft_start &&
+        recovery_fix_index_after_warmup == 1;
+    const bool hold_velocity_for_recovery_soft_start =
+        config_.enable_gnss_recovery_soft_start &&
+        recovery_fix_index_after_warmup > 0 &&
+        recovery_fix_index_after_warmup <= config_.gnss_recovery_velocity_hold_fix_count;
+    const bool hold_course_for_recovery_soft_start =
+        config_.enable_gnss_recovery_soft_start &&
+        recovery_fix_index_after_warmup > 0 &&
+        recovery_fix_index_after_warmup <= config_.gnss_recovery_course_hold_fix_count;
+
+    // 位置量测模型：
+    //   z_pos = p_ned
+    //   h_pos(x) = nominal position
+    //
+    // 所以对应的 3x11 Jacobian 很简单：
+    //   位置误差 block 是 3x3 单位阵
+    //   其他 block 全是 0
+    //
+    // 直观理解：
+    //   GNSS 位置直接观测位置，不直接观测速度、姿态、bias、尺度因子。
+    Eigen::Matrix<double, 3, 1> position_innovation =
+        ToEigen(gnss.position_ned_m) - ToEigen(state_.position_ned_m);
+    result.debug.gnss_position.attempted = true;
+    result.debug.gnss_position.measured = gnss.position_ned_m;
+    result.debug.gnss_position.predicted = state_.position_ned_m;
+    result.debug.gnss_position.innovation = ToCore(position_innovation);
+    result.debug.gnss_position.gate = config_.gnss_position_nis_gate;
+    Eigen::Matrix<double, 3, kErrorStateDim> H_pos =
+        Eigen::Matrix<double, 3, kErrorStateDim>::Zero();
+    H_pos.block<3, 3>(0, kPosN) = Matrix3d::Identity();
+
+    const double nominal_position_std_m =
+        std::max(config_.gnss_position_std_m, config_.gnss_position_std_m * std::max(1.0, gnss.hdop));
+    double position_std_m = nominal_position_std_m;
+    if (recovery_soft_start_position_active) {
+        position_std_m *= std::max(1.0, config_.gnss_recovery_first_fix_position_std_scale);
+    }
+    const Eigen::Matrix<double, 3, 3> R_pos_gate =
+        Matrix3d::Identity() * nominal_position_std_m * nominal_position_std_m;
+    const Eigen::Matrix<double, 3, 3> R_pos_update =
+        Matrix3d::Identity() * position_std_m * position_std_m;
+
+    ErrorVector dx = ErrorVector::Zero();
+    double nis_pos = 0.0;
+    const bool position_accepted = RunKalmanUpdateWithSeparateGateNoise<3>(
+        position_innovation,
+        H_pos,
+        R_pos_gate,
+        R_pos_update,
+        config_.gnss_position_nis_gate,
+        &covariance_,
+        &dx,
+        &nis_pos
+    );
+
+    if (!position_accepted) {
+        ++consecutive_gnss_position_rejects_;
+        MarkGnssOutageStart(gnss.timestamp_ms);
+        result.state = state_;
+        result.flags.measurement_rejected = true;
+        result.debug.gnss_position.nis = nis_pos;
+        result.note = "reject gnss position update: NIS gate failed (" + FormatNis(nis_pos) + ")";
+
+        // 即使位置被拒，如果当前 GNSS 速度方向质量足够好，
+        // 仍然值得尝试用 course 去约束 yaw。
+        // 这能避免“位置一旦长期拒绝，yaw 也完全失去外部参考”的情况。
+        //
+        // 但如果当前还处在“恢复软启动”的第一帧窗口，
+        // 那就继续保持谨慎，不让 course 提前抢跑。
+        if (hold_course_for_recovery_soft_start) {
+            const double gnss_speed_mps = Norm(gnss.velocity_ned_mps);
+            if (gnss.has_velocity &&
+                gnss_speed_mps >= config_.gnss_course_update_speed_mps &&
+                gnss.hdop <= config_.gnss_course_max_hdop) {
+                append_note("skip gnss course pseudo-heading update: recovery soft-start");
+            }
+        } else {
+            try_gnss_course_update();
+        }
+
+        if (config_.enable_gnss_reacquisition && IsGnssReacquisitionCandidate(gnss)) {
+            ++consecutive_gnss_reacquire_candidates_;
+        } else {
+            consecutive_gnss_reacquire_candidates_ = 0;
+        }
+
+        if (config_.enable_gnss_reacquisition &&
+            consecutive_gnss_position_rejects_ >= config_.gnss_reacquire_reject_count_threshold &&
+            consecutive_gnss_reacquire_candidates_ >= config_.gnss_reacquire_candidate_count_threshold) {
+            const bool yaw_reset_from_velocity =
+                gnss.has_velocity &&
+                Norm(gnss.velocity_ned_mps) >= config_.gnss_reacquire_min_speed_mps;
+
+            ApplyGnssReacquisitionReset(gnss);
+            result.flags.measurement_rejected = false;
+            result.flags.gnss_position_applied = true;
+            if (gnss.has_velocity) {
+                result.flags.gnss_velocity_applied = true;
+            }
+            if (yaw_reset_from_velocity) {
+                result.flags.gnss_course_applied = true;
+            }
+            append_note(
+                "apply gnss re-acquisition reset after " +
+                std::to_string(consecutive_gnss_position_rejects_) +
+                " rejects and " +
+                std::to_string(consecutive_gnss_reacquire_candidates_) +
+                " good candidates"
+            );
+            ClearGnssOutage(gnss.timestamp_ms);
+            ResetGnssReacquisitionCounters();
+        }
+
+        if (state_.timestamp_ms < gnss.timestamp_ms) {
+            state_.timestamp_ms = gnss.timestamp_ms;
+        }
+        FinalizeDebugRecord(&result, gnss.timestamp_ms, core::ReplayEventKind::kGnssPosition);
+        return result;
+    }
+
+    ApplyErrorCorrection(dx);
+    result.flags.gnss_position_applied = true;
+    result.debug.gnss_position.accepted = true;
+    result.debug.gnss_position.nis = nis_pos;
+    ClearGnssOutage(gnss.timestamp_ms);
+    ResetGnssReacquisitionCounters();
+    append_note("apply gnss position Kalman update");
+    if (recovery_soft_start_position_active) {
+        append_note(
+            "recovery soft-start: inflate gnss position std x" +
+            FormatFixed(std::max(1.0, config_.gnss_recovery_first_fix_position_std_scale), 1)
+        );
+    }
+
+    const bool release_velocity_and_course_for_low_position_nis =
+        config_.enable_gnss_recovery_soft_start &&
+        recovery_fix_index_after_warmup == 1 &&
+        nis_pos <= config_.gnss_recovery_release_velocity_course_position_nis_threshold;
+    const bool hold_velocity_after_position_check =
+        hold_velocity_for_recovery_soft_start &&
+        !release_velocity_and_course_for_low_position_nis;
+    const bool hold_course_after_position_check =
+        hold_course_for_recovery_soft_start &&
+        !release_velocity_and_course_for_low_position_nis;
+
+    if (release_velocity_and_course_for_low_position_nis) {
+        append_note(
+            "recovery soft-start: position NIS low, release gnss velocity/course"
+        );
+    }
+
+    if (gnss.has_velocity) {
+        if (hold_velocity_after_position_check) {
+            append_note("skip gnss velocity update: recovery soft-start");
+        } else {
+            // 速度量测模型：
+            //   z_vel = v_ned
+            //   h_vel(x) = nominal velocity
+            //
+            // 所以 Jacobian 也是同样的结构：
+            //   速度误差 block 是 3x3 单位阵
+            //   其他 block 为 0
+            Eigen::Matrix<double, 3, 1> velocity_innovation =
+                ToEigen(gnss.velocity_ned_mps) - ToEigen(state_.velocity_ned_mps);
+            result.debug.gnss_velocity.attempted = true;
+            result.debug.gnss_velocity.measured = gnss.velocity_ned_mps;
+            result.debug.gnss_velocity.predicted = state_.velocity_ned_mps;
+            result.debug.gnss_velocity.innovation = ToCore(velocity_innovation);
+            result.debug.gnss_velocity.gate = config_.gnss_velocity_nis_gate;
+            Eigen::Matrix<double, 3, kErrorStateDim> H_vel =
+                Eigen::Matrix<double, 3, kErrorStateDim>::Zero();
+            H_vel.block<3, 3>(0, kVelN) = Matrix3d::Identity();
+
+            const double velocity_std_mps =
+                std::max(
+                    config_.gnss_velocity_std_mps,
+                    config_.gnss_velocity_std_mps * std::max(1.0, gnss.hdop)
+                );
+            Eigen::Matrix<double, 3, 3> R_vel =
+                Matrix3d::Identity() * velocity_std_mps * velocity_std_mps;
+
+            ErrorVector dx_vel = ErrorVector::Zero();
+            double nis_vel = 0.0;
+            const bool velocity_accepted = RunKalmanUpdate<3>(
+                velocity_innovation,
+                H_vel,
+                R_vel,
+                config_.gnss_velocity_nis_gate,
+                &covariance_,
+                &dx_vel,
+                &nis_vel
+            );
+
+            if (velocity_accepted) {
+                ApplyErrorCorrection(dx_vel);
+                result.flags.gnss_velocity_applied = true;
+                result.debug.gnss_velocity.accepted = true;
+                result.debug.gnss_velocity.nis = nis_vel;
+                append_note("apply gnss velocity Kalman update");
+            } else {
+                result.debug.gnss_velocity.nis = nis_vel;
+                append_note("reject gnss velocity update by NIS (" + FormatNis(nis_vel) + ")");
+            }
+        }
+    }
+
+    if (hold_course_after_position_check) {
+        const double gnss_speed_mps = Norm(gnss.velocity_ned_mps);
+        if (gnss.has_velocity &&
+            gnss_speed_mps >= config_.gnss_course_update_speed_mps &&
+            gnss.hdop <= config_.gnss_course_max_hdop) {
+            append_note("skip gnss course pseudo-heading update: recovery soft-start");
+        }
+    } else {
+        try_gnss_course_update();
+    }
+
+    if (state_.timestamp_ms < gnss.timestamp_ms) {
+        state_.timestamp_ms = gnss.timestamp_ms;
+    }
+
+    result.state = state_;
+    FinalizeDebugRecord(&result, gnss.timestamp_ms, core::ReplayEventKind::kGnssPosition);
+    return result;
+}
+
+core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
+    const core::ImuSample& imu_sample,
+    const core::WheelSpeedSample& wheel_sample
+) {
+    core::ReplayStepResult result{};
+    result.event_kind = core::ReplayEventKind::kImu;
+    result.event_timestamp_ms = imu_sample.timestamp_ms;
+    result.state = state_;
+
+    if (!imu_sample.valid || !wheel_sample.valid) {
+        result.note = "skip static constraint: invalid imu or wheel sample";
+        FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
+    }
+
+    // 静止检测和 ZARU 也必须在补偿后的车体系里做。
+    // 否则即使 nominal 传播用的是“车体系 gyro/accel”，
+    // 静止检测还在看原始 IMU 轴，也会导致门限和 bias 更新口径不一致。
+    const core::ImuSample imu_body_sample = TransformImuSampleToVehicleFrame(imu_sample);
+
+    const double accel_abs_error =
+        std::abs(Norm(imu_body_sample.accel_mps2) - config_.gravity_mps2);
+    const double gyro_abs_radps = config_.enable_full_3d_nominal_attitude
+        ? Norm(imu_body_sample.gyro_radps)
+        : std::abs(imu_body_sample.gyro_radps.z);
+    const bool static_detected =
+        std::abs(wheel_sample.speed_mps) < config_.static_speed_threshold_mps &&
+        accel_abs_error < config_.static_accel_abs_error_mps2 &&
+        gyro_abs_radps < config_.static_gyro_threshold_radps;
+
+    result.debug.static_detection.detected = static_detected;
+    result.debug.static_detection.wheel_speed_mps = wheel_sample.speed_mps;
+    result.debug.static_detection.accel_abs_error_mps2 = accel_abs_error;
+    result.debug.static_detection.gyro_abs_radps = gyro_abs_radps;
+
+    if (!static_detected) {
+        result.note = "static constraint inactive";
+        FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
+    }
+
+    // 静止零速更新：
+    //   z = [0, 0, 0]
+    //   h(x) = v_ned
+    //
+    // 这是最标准的 ZUPT 形式之一：
+    //   一旦确认车辆静止，就把导航速度往 0 拉。
+    // 这对隧道出口前后的漂移压制很关键，因为速度误差会直接积分成位置误差。
+    Eigen::Matrix<double, 3, 1> zero_velocity_innovation =
+        -ToEigen(state_.velocity_ned_mps);
+    result.debug.static_zero_velocity.attempted = true;
+    result.debug.static_zero_velocity.measured = core::Vector3{};
+    result.debug.static_zero_velocity.predicted = state_.velocity_ned_mps;
+    result.debug.static_zero_velocity.innovation = ToCore(zero_velocity_innovation);
+    result.debug.static_zero_velocity.gate = config_.static_velocity_nis_gate;
+    Eigen::Matrix<double, 3, kErrorStateDim> H_vel =
+        Eigen::Matrix<double, 3, kErrorStateDim>::Zero();
+    H_vel.block<3, 3>(0, kVelN) = Matrix3d::Identity();
+    Eigen::Matrix<double, 3, 3> R_vel =
+        Matrix3d::Identity() *
+        config_.static_velocity_std_mps * config_.static_velocity_std_mps;
+
+    ErrorVector dx_vel = ErrorVector::Zero();
+    double nis_vel = 0.0;
+    const bool velocity_accepted = RunKalmanUpdate<3>(
+        zero_velocity_innovation,
+        H_vel,
+        R_vel,
+        config_.static_velocity_nis_gate,
+        &covariance_,
+        &dx_vel,
+        &nis_vel
+    );
+
+    result.debug.static_gyro_bias.attempted = true;
+    result.debug.static_gyro_bias.gate = config_.static_gyro_nis_gate;
+    ErrorVector dx_bias = ErrorVector::Zero();
+    double nis_bias = 0.0;
+    bool bias_accepted = false;
+
+    if (config_.enable_full_3d_nominal_attitude) {
+        // 静止三轴陀螺 bias 更新：
+        //   z = gyro_measured_body
+        //   h(x) = b_g_body
+        //
+        // 在静止窗口里，真实角速度可以近似看成 0，
+        // 所以三轴陀螺读数都主要由 bias 主导。
+        Matrix3x13 H_bias = Matrix3x13::Zero();
+        H_bias.block<3, 3>(0, kBiasGx) = Matrix3d::Identity();
+        result.debug.static_gyro_bias.measured = imu_body_sample.gyro_radps;
+        result.debug.static_gyro_bias.predicted = state_.gyro_bias_radps;
+        result.debug.static_gyro_bias.innovation = ToCore(
+            ToEigen(imu_body_sample.gyro_radps) - ToEigen(state_.gyro_bias_radps)
+        );
+        Matrix3d R_bias =
+            Matrix3d::Identity() *
+            config_.static_gyro_bias_std_radps * config_.static_gyro_bias_std_radps;
+
+        bias_accepted = RunKalmanUpdate<3>(
+            ToEigen(imu_body_sample.gyro_radps) - ToEigen(state_.gyro_bias_radps),
+            H_bias,
+            R_bias,
+            config_.static_gyro_nis_gate,
+            &covariance_,
+            &dx_bias,
+            &nis_bias
+        );
+    } else {
+        constexpr double kYawOnlyStaticGyroStdRadps = 0.002;
+        constexpr double kYawOnlyStaticGyroNisGate = 9.0;
+        RowVectorState H_bias = RowVectorState::Zero();
+        H_bias(0, kBiasGz) = 1.0;
+        result.debug.static_gyro_bias.measured = core::Vector3{
+            0.0,
+            0.0,
+            imu_body_sample.gyro_radps.z,
+        };
+        result.debug.static_gyro_bias.predicted = core::Vector3{
+            0.0,
+            0.0,
+            state_.gyro_bias_radps.z,
+        };
+        result.debug.static_gyro_bias.innovation = core::Vector3{
+            0.0,
+            0.0,
+            imu_body_sample.gyro_radps.z - state_.gyro_bias_radps.z,
+        };
+        result.debug.static_gyro_bias.gate = kYawOnlyStaticGyroNisGate;
+        Eigen::Matrix<double, 1, 1> R_bias;
+        R_bias(0, 0) =
+            kYawOnlyStaticGyroStdRadps * kYawOnlyStaticGyroStdRadps;
+
+        bias_accepted = RunKalmanUpdate<1>(
+            Eigen::Matrix<double, 1, 1>::Constant(
+                imu_body_sample.gyro_radps.z - state_.gyro_bias_radps.z
+            ),
+            H_bias,
+            R_bias,
+            kYawOnlyStaticGyroNisGate,
+            &covariance_,
+            &dx_bias,
+            &nis_bias
+        );
+    }
+
+    result.debug.static_tilt.gate = config_.static_tilt_nis_gate;
+    ErrorVector dx_tilt = ErrorVector::Zero();
+    double nis_tilt = 0.0;
+    bool tilt_accepted = false;
+
+    if (config_.enable_full_3d_nominal_attitude &&
+        config_.enable_static_tilt_update) {
+        // 静止 tilt 伪量测：
+        //   z = [roll_from_accel, pitch_from_accel]
+        //   h(x) = [roll_nominal, pitch_nominal]
+        //
+        // 这里不再像旧版那样“检测到静止就直接把 q 重置到重力方向”，
+        // 而是把重力对准变成一个正式的 2 维 Kalman 量测：
+        // 1. 创新可见
+        // 2. NIS 可门控
+        // 3. 协方差会同步收缩
+        //
+        // 这对当前低成本车载项目更重要，因为我们现在最需要的是：
+        // “知道静止调平何时生效、何时应该拒绝”，
+        // 而不是把姿态 silently 硬改掉。
+        result.debug.static_tilt.attempted = true;
+
+        double predicted_roll_rad = 0.0;
+        double predicted_pitch_rad = 0.0;
+        RollPitchFromQuaternion(state_.q_nb, &predicted_roll_rad, &predicted_pitch_rad);
+
+        double measured_roll_rad = 0.0;
+        double measured_pitch_rad = 0.0;
+        RollPitchFromAccel(
+            imu_body_sample.accel_mps2,
+            &measured_roll_rad,
+            &measured_pitch_rad
+        );
+
+        Eigen::Matrix<double, 2, 1> innovation;
+        innovation <<
+            NormalizeAngle(measured_roll_rad - predicted_roll_rad),
+            NormalizeAngle(measured_pitch_rad - predicted_pitch_rad);
+
+        result.debug.static_tilt.measured = core::Vector3{
+            measured_roll_rad,
+            measured_pitch_rad,
+            0.0,
+        };
+        result.debug.static_tilt.predicted = core::Vector3{
+            predicted_roll_rad,
+            predicted_pitch_rad,
+            0.0,
+        };
+        result.debug.static_tilt.innovation = core::Vector3{
+            innovation(0),
+            innovation(1),
+            0.0,
+        };
+
+        Eigen::Matrix<double, 2, kErrorStateDim> H_tilt =
+            Eigen::Matrix<double, 2, kErrorStateDim>::Zero();
+
+        // 小角度误差下，dtheta_x / dtheta_y 可以近似看成 roll / pitch 的一阶修正量。
+        // 这不是“严格欧拉角微分的完整表达式”，
+        // 但对当前静止窗口下的小姿态修正已经足够实用，
+        // 也能保持实现简单透明，便于后续继续替换成更完整的重力向量量测模型。
+        H_tilt(0, kThetaX) = 1.0;
+        H_tilt(1, kThetaY) = 1.0;
+
+        Eigen::Matrix<double, 2, 2> R_tilt = Eigen::Matrix<double, 2, 2>::Zero();
+        R_tilt(0, 0) = config_.static_tilt_std_rad * config_.static_tilt_std_rad;
+        R_tilt(1, 1) = R_tilt(0, 0);
+
+        tilt_accepted = RunKalmanUpdate<2>(
+            innovation,
+            H_tilt,
+            R_tilt,
+            config_.static_tilt_nis_gate,
+            &covariance_,
+            &dx_tilt,
+            &nis_tilt
+        );
+    }
+
+    if (!velocity_accepted && !bias_accepted && !tilt_accepted) {
+        result.state = state_;
+        result.flags.measurement_rejected = true;
+        result.debug.static_zero_velocity.nis = nis_vel;
+        result.debug.static_gyro_bias.nis = nis_bias;
+        result.debug.static_tilt.nis = nis_tilt;
+        result.note =
+            "reject static updates: velocity NIS=" + FormatNis(nis_vel) +
+            ", bias NIS=" + FormatNis(nis_bias) +
+            ", tilt NIS=" + FormatNis(nis_tilt);
+        FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
+    }
+
+    if (velocity_accepted) {
+        ApplyErrorCorrection(dx_vel);
+        result.debug.static_zero_velocity.accepted = true;
+        result.debug.static_zero_velocity.nis = nis_vel;
+    } else {
+        result.debug.static_zero_velocity.nis = nis_vel;
+    }
+    if (bias_accepted) {
+        ApplyErrorCorrection(dx_bias);
+        result.debug.static_gyro_bias.accepted = true;
+        result.debug.static_gyro_bias.nis = nis_bias;
+    } else {
+        result.debug.static_gyro_bias.nis = nis_bias;
+    }
+    if (tilt_accepted) {
+        ApplyErrorCorrection(dx_tilt);
+        result.debug.static_tilt.accepted = true;
+        result.debug.static_tilt.nis = nis_tilt;
+    } else {
+        result.debug.static_tilt.nis = nis_tilt;
+    }
+
+    if (config_.enable_full_3d_nominal_attitude &&
+        config_.enable_static_gyro_bias_blend &&
+        config_.static_gyro_bias_blend_alpha > 0.0) {
+        // 这里额外做一次“静止窗口 bias 低通回拉”。
+        //
+        // 这不是要取代 Kalman，而是给当前 3D 实验链路补一个工程稳定器：
+        // 1. 静止时真实角速度近似 0，所以 gyro 实测值本身就是 bias 的直接观测
+        // 2. 一旦三轴 bias 因为弱可观性或交叉耦合漂到离谱量级，
+        //    后续纯 gyro 传播很容易把 roll/pitch 积到错误姿态
+        // 3. 低通回拉比“直接硬重置 bias”更温和，也更适合反复在静止窗口里持续工作
+        const double alpha = std::clamp(config_.static_gyro_bias_blend_alpha, 0.0, 1.0);
+        const Vector3d measured_static_gyro = ToEigen(imu_body_sample.gyro_radps);
+        const Vector3d current_bias = ToEigen(state_.gyro_bias_radps);
+        state_.gyro_bias_radps = ToCore(
+            (1.0 - alpha) * current_bias + alpha * measured_static_gyro
+        );
+    }
+
+    body_forward_speed_mps_ = 0.0;
+    body_lateral_speed_mps_ = 0.0;
+    body_vertical_speed_mps_ = 0.0;
+
+    if (config_.enable_full_3d_nominal_attitude &&
+        config_.enable_static_tilt_hard_reset) {
+        // 仅作为对照实验保留旧逻辑：
+        // 在静止窗口里直接把 tilt 硬重置到当前加速度给出的重力方向。
+        //
+        // 默认不走这条路径，因为它不会留下协方差和 NIS 的诊断痕迹。
+        state_.q_nb = QuaternionFromAccelAndYaw(
+            imu_body_sample.accel_mps2,
+            YawFromQuaternion(state_.q_nb)
+        );
+    }
+    SyncNominalVelocityFromBody();
+
+    result.state = state_;
+    result.flags.static_zero_applied = true;
+    result.note = "apply ZUPT/ZARU/static-tilt Kalman updates";
+    FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
+    return result;
+}
+
+const core::NominalState3D& VehicleEskf3D::state() const {
+    return state_;
+}
+
+const VehicleEskf3DConfig& VehicleEskf3D::config() const {
+    return config_;
+}
+
+bool VehicleEskf3D::initialized() const {
+    return state_.initialized;
+}
+
+double VehicleEskf3D::current_forward_speed_mps() const {
+    return body_forward_speed_mps_;
+}
+
+const VehicleEskf3D::ErrorMatrix& VehicleEskf3D::covariance() const {
+    return covariance_;
+}
+
+void VehicleEskf3D::ResetCovariance() {
+    covariance_.setZero();
+    covariance_(kPosN, kPosN) = config_.initial_position_std_m * config_.initial_position_std_m;
+    covariance_(kPosE, kPosE) = covariance_(kPosN, kPosN);
+    covariance_(kPosD, kPosD) = covariance_(kPosN, kPosN);
+
+    covariance_(kVelN, kVelN) =
+        config_.initial_velocity_std_mps * config_.initial_velocity_std_mps;
+    covariance_(kVelE, kVelE) = covariance_(kVelN, kVelN);
+    covariance_(kVelD, kVelD) = covariance_(kVelN, kVelN);
+
+    covariance_(kThetaX, kThetaX) =
+        config_.initial_attitude_std_rad * config_.initial_attitude_std_rad;
+    covariance_(kThetaY, kThetaY) = covariance_(kThetaX, kThetaX);
+    covariance_(kThetaZ, kThetaZ) = covariance_(kThetaX, kThetaX);
+
+    covariance_(kBiasGx, kBiasGx) =
+        config_.initial_bgz_std_radps * config_.initial_bgz_std_radps;
+    covariance_(kBiasGy, kBiasGy) = covariance_(kBiasGx, kBiasGx);
+    covariance_(kBiasGz, kBiasGz) = covariance_(kBiasGx, kBiasGx);
+    covariance_(kOdoScale, kOdoScale) =
+        config_.initial_odo_scale_std * config_.initial_odo_scale_std;
+}
+
+void VehicleEskf3D::PropagateCovariance(double dt_s) {
+    ErrorMatrix F = ErrorMatrix::Identity();
+
+    // 状态转移矩阵 F = I + Fc * dt
+    //
+    // 位置 block：
+    //   dp(k+1) = dp(k) + dv(k) * dt
+    //
+    // 所以 position 对 velocity 的 Jacobian 是一个 dt * I 的 3x3 block。
+    F.block<3, 3>(kPosN, kVelN) = Matrix3d::Identity() * dt_s;
+
+    // 速度和 yaw 的耦合：
+    //
+    if (config_.enable_full_3d_nominal_attitude) {
+        // 当前 nominal 速度由 body velocity 通过 3D 姿态映射到导航系，
+        // 因此速度对 3 轴姿态误差的几何耦合仍然保留。
+        F.block<3, 3>(kVelN, kThetaX) =
+            -SkewSymmetricMatrix(ToEigen(state_.velocity_ned_mps)) * dt_s;
+
+        if (config_.enable_xy_gyro_tilt_propagation) {
+            // 完整 3D gyro 姿态传播时，三轴姿态误差都会和三轴 bias 耦合。
+            F.block<3, 3>(kThetaX, kBiasGx) = -Matrix3d::Identity() * dt_s;
+        } else {
+            // 保守 3D nominal 时，实际只传播 yaw，
+            // 因此只保留 dtheta_z 和 b_gz 的耦合。
+            F(kThetaZ, kBiasGz) = -dt_s;
+        }
+    } else {
+        // yaw-only nominal 主链路下，只保留平面速度和 yaw 的耦合，
+        // 以及 yaw 与 z 轴 gyro bias 的耦合。
+        F(kVelN, kThetaZ) = -state_.velocity_ned_mps.y * dt_s;
+        F(kVelE, kThetaZ) = state_.velocity_ned_mps.x * dt_s;
+        F(kThetaZ, kBiasGz) = -dt_s;
+    }
+
+    ErrorMatrix Q = ErrorMatrix::Zero();
+    Q(kPosN, kPosN) = config_.process_position_std_m * config_.process_position_std_m * dt_s;
+    Q(kPosE, kPosE) = Q(kPosN, kPosN);
+    Q(kPosD, kPosD) = Q(kPosN, kPosN);
+
+    Q(kVelN, kVelN) = config_.process_velocity_std_mps * config_.process_velocity_std_mps * dt_s;
+    Q(kVelE, kVelE) = Q(kVelN, kVelN);
+    Q(kVelD, kVelD) = Q(kVelN, kVelN);
+
+    Q(kThetaX, kThetaX) =
+        config_.process_attitude_std_rad * config_.process_attitude_std_rad * dt_s;
+    Q(kThetaY, kThetaY) = Q(kThetaX, kThetaX);
+    Q(kThetaZ, kThetaZ) = Q(kThetaX, kThetaX);
+
+    Q(kBiasGx, kBiasGx) =
+        config_.process_bgz_std_radps * config_.process_bgz_std_radps * dt_s;
+    Q(kBiasGy, kBiasGy) = Q(kBiasGx, kBiasGx);
+    Q(kBiasGz, kBiasGz) = Q(kBiasGx, kBiasGx);
+    Q(kOdoScale, kOdoScale) =
+        config_.process_odo_scale_std * config_.process_odo_scale_std * dt_s;
+
+    covariance_ = F * covariance_ * F.transpose() + Q;
+}
+
+void VehicleEskf3D::ApplyErrorCorrection(const ErrorVector& dx) {
+    state_.position_ned_m = ToCore(ToEigen(state_.position_ned_m) + dx.segment<3>(kPosN));
+    state_.velocity_ned_mps = ToCore(ToEigen(state_.velocity_ned_mps) + dx.segment<3>(kVelN));
+
+    if (config_.enable_full_3d_nominal_attitude) {
+        // 姿态误差回灌使用左乘小角度四元数：
+        //   q_new = dq(dtheta) * q_old
+        //
+        // 这里的 dtheta = [droll, dpitch, dyaw] 不是“重新算一个欧拉角”，
+        // 而是当前线性化点附近的微小姿态修正量。
+        const Vector3d dtheta = dx.segment<3>(kThetaX);
+        core::Quaternion delta_q{
+            1.0,
+            0.5 * dtheta.x(),
+            0.5 * dtheta.y(),
+            0.5 * dtheta.z(),
+        };
+        state_.q_nb = NormalizeQuaternion(QuaternionMultiply(delta_q, state_.q_nb));
+    } else {
+        const double corrected_yaw =
+            NormalizeAngle(YawFromQuaternion(state_.q_nb) + dx(kThetaZ));
+        state_.q_nb = QuaternionFromYaw(corrected_yaw);
+    }
+
+    state_.gyro_bias_radps = ToCore(
+        ToEigen(state_.gyro_bias_radps) + dx.segment<3>(kBiasGx)
+    );
+    state_.odo_scale = std::clamp(
+        state_.odo_scale + dx(kOdoScale),
+        config_.min_odo_scale,
+        config_.max_odo_scale
+    );
+
+    // 所有误差状态回灌完成后，立刻把 nominal velocity 重新拆回 body velocity。
+    //
+    // 这样做的目的有两个：
+    // 1. 后续轮速 / NHC / 传播层都共用同一份 body velocity 内部表示
+    // 2. 避免“状态已经改了，但内部缓存还停留在旧速度”的口径不一致
+    SyncBodyVelocityFromNominal();
+}
+
+void VehicleEskf3D::ResetGnssReacquisitionCounters() {
+    consecutive_gnss_position_rejects_ = 0;
+    consecutive_gnss_reacquire_candidates_ = 0;
+}
+
+void VehicleEskf3D::ResetGnssRecoveryWarmupState() {
+    consecutive_gnss_recovery_stable_fixes_ = 0;
+    last_gnss_fix_useful_ = false;
+}
+
+void VehicleEskf3D::MarkGnssOutageStart(std::int64_t timestamp_ms) {
+    if (!gnss_outage_active_) {
+        gnss_outage_active_ = true;
+        gnss_outage_start_timestamp_ms_ = timestamp_ms;
+    }
+}
+
+void VehicleEskf3D::ClearGnssOutage(std::int64_t timestamp_ms) {
+    gnss_outage_active_ = false;
+    gnss_outage_start_timestamp_ms_ = 0;
+    last_effective_gnss_timestamp_ms_ = timestamp_ms;
+}
+
+double VehicleEskf3D::CurrentGnssOutageDurationS(std::int64_t timestamp_ms) const {
+    if (!gnss_outage_active_ || gnss_outage_start_timestamp_ms_ <= 0) {
+        return 0.0;
+    }
+
+    return std::max(
+        0.0,
+        static_cast<double>(timestamp_ms - gnss_outage_start_timestamp_ms_) * 1e-3
+    );
+}
+
+bool VehicleEskf3D::IsGnssRecoveryStableFix(const core::LocalGnssMeasurement& gnss) const {
+    if (!gnss.useful || !gnss.has_position) {
+        return false;
+    }
+
+    if (gnss.hdop > config_.gnss_recovery_max_hdop) {
+        return false;
+    }
+
+    if (gnss.satellites_used < config_.gnss_recovery_min_satellites) {
+        return false;
+    }
+
+    return true;
+}
+
+bool VehicleEskf3D::IsGnssReacquisitionCandidate(const core::LocalGnssMeasurement& gnss) const {
+    if (!gnss.useful || !gnss.has_position || !gnss.has_velocity) {
+        return false;
+    }
+
+    const double gnss_speed_mps = Norm(gnss.velocity_ned_mps);
+    if (gnss_speed_mps < config_.gnss_reacquire_min_speed_mps) {
+        return false;
+    }
+
+    if (gnss.hdop > config_.gnss_reacquire_max_hdop) {
+        return false;
+    }
+
+    if (gnss.satellites_used < config_.gnss_reacquire_min_satellites) {
+        return false;
+    }
+
+    return true;
+}
+
+void VehicleEskf3D::ApplyGnssReacquisitionReset(const core::LocalGnssMeasurement& gnss) {
+    state_.position_ned_m = gnss.position_ned_m;
+
+    if (gnss.has_velocity) {
+        state_.velocity_ned_mps = gnss.velocity_ned_mps;
+        if (Norm(gnss.velocity_ned_mps) >= config_.gnss_reacquire_min_speed_mps) {
+            state_.q_nb = ReplaceYawPreserveTilt(
+                state_.q_nb,
+                std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
+            );
+        }
+    }
+
+    state_.timestamp_ms = gnss.timestamp_ms;
+    SyncBodyVelocityFromNominal();
+    last_nhc_attempt_timestamp_ms_ = 0;
+    ClearGnssOutage(gnss.timestamp_ms);
+
+    if (config_.gnss_reacquire_reset_covariance) {
+        ResetCovariance();
+    }
+}
+
+core::ImuSample VehicleEskf3D::TransformImuSampleToVehicleFrame(
+    const core::ImuSample& imu_sample
+) const {
+    core::ImuSample transformed_sample = imu_sample;
+
+    // 固定安装补偿只旋转向量，不改时间戳和 valid 标志。
+    //
+    // 这里同时处理 gyro 和 accel，原因是两者都定义在 IMU 原始坐标系：
+    // 1. 姿态传播需要用到补偿后的角速度
+    // 2. tilt 初始化 / 静止检测需要用到补偿后的加速度
+    transformed_sample.gyro_radps =
+        ToCore(imu_to_vehicle_rotation_ * ToEigen(imu_sample.gyro_radps));
+    transformed_sample.accel_mps2 =
+        ToCore(imu_to_vehicle_rotation_ * ToEigen(imu_sample.accel_mps2));
+    return transformed_sample;
+}
+
+Vector3d VehicleEskf3D::CorrectedBodyAngularRateRadps(
+    const core::ImuSample& imu_body_sample
+) const {
+    // 当前 lever-arm 补偿用的是“去掉当前 gyro bias 估计后的车体系角速度”。
+    //
+    // 这样做的目的很朴素：
+    // - lever-arm 项本质上是 omega x r
+    // - 如果 omega 里还夹着慢变 bias，就会把一个本来几何意义很明确的刚体速度项算偏
+    return ToEigen(imu_body_sample.gyro_radps) - ToEigen(state_.gyro_bias_radps);
+}
+
+Vector3d VehicleEskf3D::VehicleReferenceVelocityFromImuPoint(
+    const Vector3d& body_velocity_at_imu_mps,
+    const Vector3d& body_angular_rate_radps
+) const {
+    if (!config_.enable_vehicle_reference_lever_arm_compensation ||
+        vehicle_ref_to_imu_lever_arm_m_.norm() <= 1e-6) {
+        return body_velocity_at_imu_mps;
+    }
+
+    // 刚体运动关系：
+    //   v_imu = v_ref + omega x r_ref_to_imu
+    //
+    // 所以：
+    //   v_ref = v_imu - omega x r_ref_to_imu
+    //
+    // 大白话：
+    // - 如果设备装在支架上，它在转弯时会“被带着多跑一点圈”
+    // - 我们这里就是把这份“因为离参考点太远而多出来的速度”减掉
+    return body_velocity_at_imu_mps -
+        SkewSymmetricMatrix(body_angular_rate_radps) * vehicle_ref_to_imu_lever_arm_m_;
+}
+
+Matrix3d VehicleEskf3D::LeverArmBiasJacobian() const {
+    if (!config_.enable_vehicle_reference_lever_arm_compensation ||
+        vehicle_ref_to_imu_lever_arm_m_.norm() <= 1e-6) {
+        return Matrix3d::Zero();
+    }
+
+    // v_ref = v_imu - (gyro_meas - b_g) x r
+    //       = v_imu - gyro_meas x r + b_g x r
+    //
+    // 因此：
+    //   d(v_ref)/d(b_g) = -skew(r)
+    //
+    // 这里直接返回完整 3x3 Jacobian，wheel / NHC 各自拿需要的行即可。
+    return -SkewSymmetricMatrix(vehicle_ref_to_imu_lever_arm_m_);
+}
+
+void VehicleEskf3D::SyncBodyVelocityFromNominal() {
+    const Vector3d body_velocity_mps = BodyVelocityFromNominal(state_);
+    body_forward_speed_mps_ = body_velocity_mps.x();
+    body_lateral_speed_mps_ = body_velocity_mps.y();
+    body_vertical_speed_mps_ = body_velocity_mps.z();
+}
+
+void VehicleEskf3D::SyncNominalVelocityFromBody() {
+    const Vector3d body_velocity_mps{
+        body_forward_speed_mps_,
+        body_lateral_speed_mps_,
+        body_vertical_speed_mps_,
+    };
+    state_.velocity_ned_mps = ToCore(NominalVelocityFromBody(state_.q_nb, body_velocity_mps));
+}
+
+void VehicleEskf3D::FillCovarianceDiag(
+    std::array<double, core::kVehicleEskfErrorStateDim>* output
+) const {
+    for (int index = 0; index < kErrorStateDim; ++index) {
+        (*output)[static_cast<std::size_t>(index)] = covariance_(index, index);
+    }
+}
+
+void VehicleEskf3D::FinalizeDebugRecord(
+    core::ReplayStepResult* result,
+    std::int64_t timestamp_ms,
+    core::ReplayEventKind event_kind
+) const {
+    result->event_timestamp_ms = timestamp_ms;
+    result->event_kind = event_kind;
+    result->state = state_;
+    result->debug.timestamp_ms = timestamp_ms;
+    result->debug.event_kind = event_kind;
+    result->debug.current_forward_speed_mps = body_forward_speed_mps_;
+    result->debug.current_lateral_speed_mps = body_lateral_speed_mps_;
+    result->debug.current_vertical_speed_mps = body_vertical_speed_mps_;
+    FillCovarianceDiag(&result->debug.covariance_diag);
+}
+
+}  // namespace ins_fusion::nav

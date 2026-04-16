@@ -1,0 +1,30 @@
+.DS_Store
+
+# IDE / editor
+.idea/
+.vscode/
+
+# Python virtual env / cache
+.venv/
+__pycache__/
+*.pyc
+.pycache/
+.pytest_cache/
+.mypy_cache/
+
+# Matplotlib / notebook local cache
+.mpl-cache/
+
+# CMake / build outputs
+build/
+build_py/
+cmake-build-*/
+compile_commands.json
+
+# Generated artifacts and reports
+artifacts/
+
+# OS / misc temp files
+*.swp
+*.swo
+*~

@@ -1,0 +1,954 @@
+#include "ins_fusion/nav/vehicle_eskf_3d.h"
+
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+ins_fusion::core::Quaternion QuaternionFromRollPitchYaw(
+    double roll_rad,
+    double pitch_rad,
+    double yaw_rad
+) {
+    const double half_roll = 0.5 * roll_rad;
+    const double half_pitch = 0.5 * pitch_rad;
+    const double half_yaw = 0.5 * yaw_rad;
+
+    const double cr = std::cos(half_roll);
+    const double sr = std::sin(half_roll);
+    const double cp = std::cos(half_pitch);
+    const double sp = std::sin(half_pitch);
+    const double cy = std::cos(half_yaw);
+    const double sy = std::sin(half_yaw);
+
+    return ins_fusion::core::Quaternion{
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    };
+}
+
+double NormalizeAngle(double angle_rad) {
+    while (angle_rad > kPi) {
+        angle_rad -= 2.0 * kPi;
+    }
+    while (angle_rad < -kPi) {
+        angle_rad += 2.0 * kPi;
+    }
+    return angle_rad;
+}
+
+double RollFromQuaternion(const ins_fusion::core::Quaternion& q) {
+    const double sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z);
+    const double cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+    return std::atan2(sinr_cosp, cosr_cosp);
+}
+
+double PitchFromQuaternion(const ins_fusion::core::Quaternion& q) {
+    const double sinp = 2.0 * (q.w * q.y - q.z * q.x);
+    if (std::abs(sinp) >= 1.0) {
+        return std::copysign(kPi / 2.0, sinp);
+    }
+    return std::asin(sinp);
+}
+
+double YawFromQuaternion(const ins_fusion::core::Quaternion& q) {
+    const double siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
+    const double cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+    return std::atan2(siny_cosp, cosy_cosp);
+}
+
+ins_fusion::core::Vector3 RotateBodyVelocityToNav(
+    const ins_fusion::core::Quaternion& q_nb,
+    const ins_fusion::core::Vector3& body_velocity_mps
+) {
+    // 这个 helper 的作用只有一个：
+    // 给 smoke test 生成一组“姿态和速度彼此自洽”的初值。
+    //
+    // 如果测试里随手填一个导航系速度，再配一个带 roll/pitch 的姿态，
+    // 旋回车体系后就可能凭空出现很大的侧向/竖向速度，
+    // 让 NHC 在门控阶段直接拒绝，导致测不到真正想测的逻辑。
+    //
+    // 这里按和主代码一致的 quaternion 约定，
+    // 把车体系速度旋到导航系，确保测试初始条件是物理自洽的。
+    const double ww = q_nb.w * q_nb.w;
+    const double xx = q_nb.x * q_nb.x;
+    const double yy = q_nb.y * q_nb.y;
+    const double zz = q_nb.z * q_nb.z;
+    const double wx = q_nb.w * q_nb.x;
+    const double wy = q_nb.w * q_nb.y;
+    const double wz = q_nb.w * q_nb.z;
+    const double xy = q_nb.x * q_nb.y;
+    const double xz = q_nb.x * q_nb.z;
+    const double yz = q_nb.y * q_nb.z;
+
+    const double c00 = ww + xx - yy - zz;
+    const double c01 = 2.0 * (xy - wz);
+    const double c02 = 2.0 * (xz + wy);
+    const double c10 = 2.0 * (xy + wz);
+    const double c11 = ww - xx + yy - zz;
+    const double c12 = 2.0 * (yz - wx);
+    const double c20 = 2.0 * (xz - wy);
+    const double c21 = 2.0 * (yz + wx);
+    const double c22 = ww - xx - yy + zz;
+
+    return ins_fusion::core::Vector3{
+        c00 * body_velocity_mps.x + c01 * body_velocity_mps.y + c02 * body_velocity_mps.z,
+        c10 * body_velocity_mps.x + c11 * body_velocity_mps.y + c12 * body_velocity_mps.z,
+        c20 * body_velocity_mps.x + c21 * body_velocity_mps.y + c22 * body_velocity_mps.z,
+    };
+}
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+void TestStaticTiltUpdateReducesTiltError() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_static_tilt_update = true;
+    config.enable_static_tilt_hard_reset = false;
+    config.enable_tilt_leveling = false;
+    config.initial_attitude_std_rad = 15.0 * kPi / 180.0;
+    config.static_tilt_std_rad = 2.5 * kPi / 180.0;
+
+    VehicleEskf3D filter{config};
+
+    constexpr double initial_roll_rad = 12.0 * kPi / 180.0;
+    constexpr double initial_pitch_rad = -7.0 * kPi / 180.0;
+    constexpr double initial_yaw_rad = 18.0 * kPi / 180.0;
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.q_nb = QuaternionFromRollPitchYaw(
+        initial_roll_rad,
+        initial_pitch_rad,
+        initial_yaw_rad
+    );
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -config.gravity_mps2};
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 0.0;
+
+    const auto result = filter.UpdateStaticConstraint(imu, wheel);
+    const double updated_roll_rad = RollFromQuaternion(result.state.q_nb);
+    const double updated_pitch_rad = PitchFromQuaternion(result.state.q_nb);
+
+    Require(result.debug.static_tilt.attempted, "static tilt update should be attempted");
+    Require(result.debug.static_tilt.accepted, "static tilt update should be accepted");
+    Require(
+        std::abs(updated_roll_rad) < std::abs(initial_roll_rad),
+        "static tilt update should reduce roll error"
+    );
+    Require(
+        std::abs(updated_pitch_rad) < std::abs(initial_pitch_rad),
+        "static tilt update should reduce pitch error"
+    );
+}
+
+void TestStaticTiltHardResetPreservesYaw() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_static_tilt_update = false;
+    config.enable_static_tilt_hard_reset = true;
+    config.enable_tilt_leveling = false;
+
+    VehicleEskf3D filter{config};
+
+    constexpr double initial_roll_rad = -9.0 * kPi / 180.0;
+    constexpr double initial_pitch_rad = 6.0 * kPi / 180.0;
+    constexpr double initial_yaw_rad = -32.0 * kPi / 180.0;
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.q_nb = QuaternionFromRollPitchYaw(
+        initial_roll_rad,
+        initial_pitch_rad,
+        initial_yaw_rad
+    );
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -config.gravity_mps2};
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 0.0;
+
+    const auto result = filter.UpdateStaticConstraint(imu, wheel);
+    const double updated_roll_rad = RollFromQuaternion(result.state.q_nb);
+    const double updated_pitch_rad = PitchFromQuaternion(result.state.q_nb);
+    const double updated_yaw_rad = YawFromQuaternion(result.state.q_nb);
+
+    Require(
+        std::abs(updated_roll_rad) < 1.0 * kPi / 180.0,
+        "static tilt hard reset should bring roll close to level"
+    );
+    Require(
+        std::abs(updated_pitch_rad) < 1.0 * kPi / 180.0,
+        "static tilt hard reset should bring pitch close to level"
+    );
+    Require(
+        std::abs(NormalizeAngle(updated_yaw_rad - initial_yaw_rad)) < 1e-6,
+        "static tilt hard reset should preserve yaw"
+    );
+}
+
+void TestGnssRecoveryWarmupSkipsEdgeFixes() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_gnss_recovery_warmup = true;
+    config.gnss_recovery_good_fix_count_threshold = 2;
+    config.gnss_recovery_max_hdop = 3.0;
+    config.gnss_recovery_min_satellites = 7;
+    config.enable_gnss_reacquisition = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{0.0, 0.0, 0.0};
+    filter.Initialize(state);
+
+    LocalGnssMeasurement invalid_fix{};
+    invalid_fix.timestamp_ms = 1000;
+    invalid_fix.useful = false;
+    invalid_fix.has_position = false;
+
+    const auto invalid_result = filter.UpdateGnssPosition(invalid_fix);
+    Require(
+        invalid_result.note.find("unusable fix") != std::string::npos,
+        "invalid gnss should be skipped as unusable"
+    );
+
+    LocalGnssMeasurement weak_edge_fix{};
+    weak_edge_fix.timestamp_ms = 2000;
+    weak_edge_fix.useful = true;
+    weak_edge_fix.has_position = true;
+    weak_edge_fix.position_ned_m = Vector3{1.0, 0.0, 0.0};
+    weak_edge_fix.hdop = 5.0;
+    weak_edge_fix.satellites_used = 6;
+
+    const auto weak_edge_result = filter.UpdateGnssPosition(weak_edge_fix);
+    Require(
+        !weak_edge_result.debug.gnss_position.attempted,
+        "weak recovery edge fix should not enter gnss position update"
+    );
+    Require(
+        weak_edge_result.note.find("recovery warmup") != std::string::npos,
+        "weak recovery edge fix should be marked as recovery warmup"
+    );
+
+    LocalGnssMeasurement first_good_fix{};
+    first_good_fix.timestamp_ms = 3000;
+    first_good_fix.useful = true;
+    first_good_fix.has_position = true;
+    first_good_fix.position_ned_m = Vector3{1.2, 0.0, 0.0};
+    first_good_fix.hdop = 1.0;
+    first_good_fix.satellites_used = 10;
+
+    const auto first_good_result = filter.UpdateGnssPosition(first_good_fix);
+    Require(
+        !first_good_result.debug.gnss_position.attempted,
+        "the first stable fix after outage should still stay in warmup"
+    );
+    Require(
+        first_good_result.note.find("recovery warmup") != std::string::npos,
+        "the first stable fix after outage should still report recovery warmup"
+    );
+
+    LocalGnssMeasurement second_good_fix = first_good_fix;
+    second_good_fix.timestamp_ms = 4000;
+    second_good_fix.position_ned_m = Vector3{1.4, 0.0, 0.0};
+
+    const auto second_good_result = filter.UpdateGnssPosition(second_good_fix);
+    Require(
+        second_good_result.debug.gnss_position.attempted,
+        "the second stable fix after outage should enter gnss position update"
+    );
+    Require(
+        second_good_result.debug.gnss_position.accepted,
+        "the second stable fix after outage should be accepted in this smoke test"
+    );
+}
+
+void TestGnssRecoverySoftStartHoldsVelocityAndCourse() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_gnss_recovery_warmup = true;
+    config.gnss_recovery_good_fix_count_threshold = 2;
+    config.gnss_recovery_max_hdop = 3.0;
+    config.gnss_recovery_min_satellites = 7;
+    config.enable_gnss_recovery_soft_start = true;
+    config.gnss_recovery_first_fix_position_std_scale = 3.0;
+    config.gnss_recovery_velocity_hold_fix_count = 1;
+    config.gnss_recovery_course_hold_fix_count = 1;
+    config.enable_gnss_reacquisition = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.gnss_course_update_speed_mps = 5.0;
+    config.gnss_course_max_hdop = 2.0;
+
+    VehicleEskf3D filter{config};
+
+    LocalGnssMeasurement init_fix{};
+    init_fix.timestamp_ms = 0;
+    init_fix.useful = true;
+    init_fix.has_position = true;
+    init_fix.has_velocity = true;
+    init_fix.position_ned_m = ins_fusion::core::Vector3{0.0, 0.0, 0.0};
+    init_fix.velocity_ned_mps = ins_fusion::core::Vector3{10.0, 0.0, 0.0};
+    init_fix.hdop = 1.0;
+    init_fix.satellites_used = 10;
+
+    const auto init_result = filter.UpdateGnssPosition(init_fix);
+    Require(init_result.flags.gnss_position_applied, "initial gnss fix should initialize filter");
+
+    LocalGnssMeasurement invalid_fix{};
+    invalid_fix.timestamp_ms = 1000;
+    invalid_fix.useful = false;
+    invalid_fix.has_position = false;
+    filter.UpdateGnssPosition(invalid_fix);
+
+    LocalGnssMeasurement first_good_fix = init_fix;
+    first_good_fix.timestamp_ms = 2000;
+    first_good_fix.position_ned_m = ins_fusion::core::Vector3{2.0, 0.0, 0.0};
+
+    const auto first_good_result = filter.UpdateGnssPosition(first_good_fix);
+    Require(
+        !first_good_result.debug.gnss_position.attempted,
+        "the first stable recovery fix should still stay in warmup"
+    );
+
+    LocalGnssMeasurement second_good_fix = init_fix;
+    second_good_fix.timestamp_ms = 3000;
+    second_good_fix.position_ned_m = ins_fusion::core::Vector3{30.0, 0.0, 0.0};
+
+    const auto second_good_result = filter.UpdateGnssPosition(second_good_fix);
+    Require(
+        second_good_result.debug.gnss_position.attempted &&
+            second_good_result.debug.gnss_position.accepted,
+        "the first accepted recovery fix should apply gnss position"
+    );
+    Require(
+        !second_good_result.debug.gnss_velocity.attempted,
+        "the first accepted recovery fix should hold gnss velocity"
+    );
+    Require(
+        !second_good_result.debug.gnss_course.attempted,
+        "the first accepted recovery fix should hold gnss course"
+    );
+    Require(
+        second_good_result.note.find("recovery soft-start") != std::string::npos,
+        "the first accepted recovery fix should be marked as recovery soft-start"
+    );
+
+    LocalGnssMeasurement third_good_fix = init_fix;
+    third_good_fix.timestamp_ms = 4000;
+    third_good_fix.position_ned_m = ins_fusion::core::Vector3{32.0, 0.0, 0.0};
+
+    const auto third_good_result = filter.UpdateGnssPosition(third_good_fix);
+    Require(
+        third_good_result.debug.gnss_velocity.attempted,
+        "the second accepted recovery fix should release gnss velocity"
+    );
+    Require(
+        third_good_result.debug.gnss_course.attempted,
+        "the second accepted recovery fix should release gnss course"
+    );
+}
+
+void TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_gnss_recovery_warmup = true;
+    config.gnss_recovery_good_fix_count_threshold = 2;
+    config.gnss_recovery_max_hdop = 3.0;
+    config.gnss_recovery_min_satellites = 7;
+    config.enable_gnss_recovery_soft_start = true;
+    config.gnss_recovery_first_fix_position_std_scale = 3.0;
+    config.gnss_recovery_velocity_hold_fix_count = 1;
+    config.gnss_recovery_course_hold_fix_count = 1;
+    config.gnss_recovery_release_velocity_course_position_nis_threshold = 4.0;
+    config.enable_gnss_reacquisition = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.gnss_course_update_speed_mps = 5.0;
+    config.gnss_course_max_hdop = 2.0;
+
+    VehicleEskf3D filter{config};
+
+    LocalGnssMeasurement init_fix{};
+    init_fix.timestamp_ms = 0;
+    init_fix.useful = true;
+    init_fix.has_position = true;
+    init_fix.has_velocity = true;
+    init_fix.position_ned_m = ins_fusion::core::Vector3{0.0, 0.0, 0.0};
+    init_fix.velocity_ned_mps = ins_fusion::core::Vector3{10.0, 0.0, 0.0};
+    init_fix.hdop = 1.0;
+    init_fix.satellites_used = 10;
+    filter.UpdateGnssPosition(init_fix);
+
+    LocalGnssMeasurement invalid_fix{};
+    invalid_fix.timestamp_ms = 1000;
+    invalid_fix.useful = false;
+    invalid_fix.has_position = false;
+    filter.UpdateGnssPosition(invalid_fix);
+
+    LocalGnssMeasurement warmup_fix = init_fix;
+    warmup_fix.timestamp_ms = 2000;
+    warmup_fix.position_ned_m = ins_fusion::core::Vector3{2.0, 0.0, 0.0};
+    filter.UpdateGnssPosition(warmup_fix);
+
+    LocalGnssMeasurement low_nis_fix = init_fix;
+    low_nis_fix.timestamp_ms = 3000;
+    low_nis_fix.position_ned_m = ins_fusion::core::Vector3{4.0, 0.0, 0.0};
+
+    const auto low_nis_result = filter.UpdateGnssPosition(low_nis_fix);
+    Require(
+        low_nis_result.debug.gnss_position.accepted,
+        "the first accepted recovery fix should pass position update"
+    );
+    Require(
+        low_nis_result.debug.gnss_velocity.attempted,
+        "a low-NIS recovery fix should release gnss velocity immediately"
+    );
+    Require(
+        low_nis_result.debug.gnss_course.attempted,
+        "a low-NIS recovery fix should release gnss course immediately"
+    );
+    Require(
+        low_nis_result.note.find("release gnss velocity/course") != std::string::npos,
+        "the note should explain that velocity/course were released by low position NIS"
+    );
+}
+
+void TestGnssRecoverySoftStartDoesNotLoosenPositionGate() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_gnss_recovery_warmup = true;
+    config.gnss_recovery_good_fix_count_threshold = 2;
+    config.gnss_recovery_max_hdop = 3.0;
+    config.gnss_recovery_min_satellites = 7;
+    config.enable_gnss_recovery_soft_start = true;
+    config.gnss_recovery_first_fix_position_std_scale = 3.0;
+    config.enable_gnss_reacquisition = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+
+    VehicleEskf3D filter{config};
+
+    LocalGnssMeasurement init_fix{};
+    init_fix.timestamp_ms = 0;
+    init_fix.useful = true;
+    init_fix.has_position = true;
+    init_fix.has_velocity = true;
+    init_fix.position_ned_m = ins_fusion::core::Vector3{0.0, 0.0, 0.0};
+    init_fix.velocity_ned_mps = ins_fusion::core::Vector3{10.0, 0.0, 0.0};
+    init_fix.hdop = 1.0;
+    init_fix.satellites_used = 10;
+    filter.UpdateGnssPosition(init_fix);
+
+    LocalGnssMeasurement invalid_fix{};
+    invalid_fix.timestamp_ms = 1000;
+    invalid_fix.useful = false;
+    invalid_fix.has_position = false;
+    filter.UpdateGnssPosition(invalid_fix);
+
+    LocalGnssMeasurement warmup_fix = init_fix;
+    warmup_fix.timestamp_ms = 2000;
+    warmup_fix.position_ned_m = ins_fusion::core::Vector3{2.0, 0.0, 0.0};
+    filter.UpdateGnssPosition(warmup_fix);
+
+    // 这个点故意做得很离谱：
+    // - 如果软启动把“放大后的 R”同时用于门控，
+    //   它就可能被错误地放进来
+    // - 正确逻辑应该是：门控仍按正常 GNSS 噪声判断，所以它必须被拒绝
+    LocalGnssMeasurement bad_recovery_fix = init_fix;
+    bad_recovery_fix.timestamp_ms = 3000;
+    bad_recovery_fix.position_ned_m = ins_fusion::core::Vector3{1000.0, 0.0, 0.0};
+
+    const auto bad_recovery_result = filter.UpdateGnssPosition(bad_recovery_fix);
+    Require(
+        bad_recovery_result.debug.gnss_position.attempted,
+        "the first accepted recovery fix should still attempt gnss position update"
+    );
+    Require(
+        !bad_recovery_result.debug.gnss_position.accepted,
+        "recovery soft-start must not let a clearly bad position fix bypass NIS gate"
+    );
+    Require(
+        bad_recovery_result.note.find("NIS gate failed") != std::string::npos,
+        "a clearly bad recovery position fix should be rejected by NIS gate"
+    );
+}
+
+void TestNhcAdaptiveNoiseRelaxesHighTurnConstraint() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig strict_config{};
+    strict_config.enable_full_3d_nominal_attitude = true;
+    strict_config.enable_tilt_leveling = false;
+    strict_config.enable_static_tilt_update = false;
+    strict_config.enable_nhc_adaptive_noise = false;
+    strict_config.enable_nhc_motion_gate = false;
+    strict_config.enable_nhc_relax_lateral_when_gnss_available = false;
+    strict_config.nhc_lateral_velocity_std_mps = 0.2;
+    strict_config.nhc_vertical_velocity_std_mps = 0.1;
+    strict_config.nhc_nis_gate = 16.0;
+
+    VehicleEskf3DConfig adaptive_config = strict_config;
+    adaptive_config.enable_nhc_adaptive_noise = true;
+    adaptive_config.nhc_adaptive_gyro_z_ref_radps = 0.05;
+    adaptive_config.nhc_adaptive_lateral_accel_ref_mps2 = 0.5;
+    adaptive_config.nhc_adaptive_noise_scale_max = 10.0;
+
+    VehicleEskf3D adaptive_filter{adaptive_config};
+    VehicleEskf3D strict_filter{strict_config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 2.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+
+    adaptive_filter.Initialize(state);
+    strict_filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix tight_covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-3;
+    adaptive_filter.SetCovariance(tight_covariance);
+    strict_filter.SetCovariance(tight_covariance);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.2};
+    imu.accel_mps2 = Vector3{0.0, 1.0, -9.81};
+
+    const auto strict_result = strict_filter.UpdateNhcConstraint(1000, wheel, imu);
+    const auto adaptive_result = adaptive_filter.UpdateNhcConstraint(1000, wheel, imu);
+
+    Require(
+        strict_result.debug.nhc_velocity.attempted,
+        "strict NHC should attempt update in this smoke test"
+    );
+    Require(
+        !strict_result.debug.nhc_velocity.accepted,
+        "strict NHC should reject this high-turn lateral error case"
+    );
+    Require(
+        adaptive_result.debug.nhc_velocity.accepted,
+        "adaptive NHC should relax noise and accept this case"
+    );
+    Require(
+        adaptive_result.note.find("NHC noise scale lat x") != std::string::npos,
+        "adaptive NHC acceptance note should expose per-axis noise scaling"
+    );
+}
+
+void TestNhcMotionGateSkipsHighTurnConstraint() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_nhc_adaptive_noise = false;
+    config.enable_nhc_motion_gate = true;
+    config.nhc_motion_gate_max_gyro_z_radps = 0.05;
+    config.nhc_motion_gate_max_lateral_accel_mps2 = 0.5;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 2.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    filter.Initialize(state);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.2};
+    imu.accel_mps2 = Vector3{0.0, 1.0, -9.81};
+
+    const auto result = filter.UpdateNhcConstraint(1000, wheel, imu);
+
+    Require(
+        result.debug.nhc_velocity.attempted,
+        "NHC motion gate test should still mark that NHC entry was reached"
+    );
+    Require(
+        !result.debug.nhc_velocity.accepted,
+        "NHC motion gate should not accept a skipped update"
+    );
+    Require(
+        result.note.find("high-dynamic motion gate") != std::string::npos,
+        "NHC motion gate skip note should explain why update was skipped"
+    );
+}
+
+void TestNhcOutageAwareInitialHoldSkipsEarlyOutage() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_nhc_adaptive_noise = false;
+    config.enable_nhc_motion_gate = false;
+    config.enable_nhc_outage_aware_gate = true;
+    config.nhc_outage_initial_hold_s = 5.0;
+    config.nhc_outage_noise_ramp_s = 10.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.2, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    filter.Initialize(state);
+    filter.SetGnssAvailability(false, 1000);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 3000;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+
+    ImuSample imu{};
+    imu.timestamp_ms = 3000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -9.81};
+
+    const auto result = filter.UpdateNhcConstraint(3000, wheel, imu);
+
+    Require(result.debug.nhc_velocity.attempted, "outage-aware NHC should reach NHC entry");
+    Require(
+        !result.debug.nhc_velocity.accepted,
+        "outage-aware initial hold should skip NHC in early outage seconds"
+    );
+    Require(
+        result.note.find("outage-aware initial hold") != std::string::npos,
+        "outage-aware NHC should explain early-hold skip reason"
+    );
+}
+
+void TestWheelLeverArmCompensationUsesVehicleReferenceForwardSpeed() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_vehicle_reference_lever_arm_compensation = true;
+    config.vehicle_ref_to_imu_y_m = 1.0;
+    config.wheel_speed_std_mps = 0.2;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{9.5, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 100;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 200;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+
+    const auto result = filter.UpdateWheelSpeed(wheel);
+
+    Require(result.debug.wheel_speed.accepted, "wheel update should be accepted in lever-arm test");
+    Require(
+        std::abs(result.debug.wheel_speed.predicted - 10.0) < 1e-6,
+        "lever-arm compensation should convert imu-point speed back to vehicle-reference speed"
+    );
+    Require(
+        std::abs(result.debug.wheel_speed.innovation) < 1e-6,
+        "with correct lever-arm compensation the wheel innovation should be near zero"
+    );
+}
+
+void TestNhcDoesNotDriveTiltInYawOnlyTiltHoldMode() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_xy_gyro_tilt_propagation = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_nhc_adaptive_noise = false;
+
+    VehicleEskf3D filter{config};
+
+    constexpr double initial_roll_rad = 5.0 * kPi / 180.0;
+    constexpr double initial_pitch_rad = -3.0 * kPi / 180.0;
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(initial_roll_rad, initial_pitch_rad, 0.0);
+    state.velocity_ned_mps = RotateBodyVelocityToNav(
+        state.q_nb,
+        // 故意保留一小点 lateral / vertical body velocity，
+        // 让 NHC 真的会产生非零 innovation 并执行一次修正。
+        //
+        // 这样测试覆盖到的是：
+        // 1. NHC 不只是“被接受”
+        // 2. 而且在真实发生 correction 时，也不会把 roll/pitch 改掉
+        Vector3{12.0, 0.08, 0.04}
+    );
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix tight_covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-3;
+    // 这里特意加入一点“tilt 和其它状态的交叉协方差”。
+    //
+    // 大白话：
+    // 如果没有这一步，旧逻辑在对角协方差下也可能碰巧不改 tilt，
+    // 但真实日志里的问题恰恰来自协方差耦合。
+    // 所以这条 smoke test 必须把“侧门”也模拟出来。
+    tight_covariance(VehicleEskf3D::kThetaX, VehicleEskf3D::kVelN) = 5e-4;
+    tight_covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kThetaX) = 5e-4;
+    tight_covariance(VehicleEskf3D::kThetaY, VehicleEskf3D::kVelD) = 5e-4;
+    tight_covariance(VehicleEskf3D::kVelD, VehicleEskf3D::kThetaY) = 5e-4;
+    filter.SetCovariance(tight_covariance);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 12.0;
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.01};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -9.81};
+
+    const auto result = filter.UpdateNhcConstraint(1000, wheel, imu);
+    const double updated_roll_rad = RollFromQuaternion(result.state.q_nb);
+    const double updated_pitch_rad = PitchFromQuaternion(result.state.q_nb);
+
+    Require(
+        result.debug.nhc_velocity.accepted,
+        "NHC should be accepted in this yaw-only tilt-hold smoke test"
+    );
+    Require(
+        std::abs(updated_roll_rad - initial_roll_rad) < 1e-6,
+        "yaw-only tilt-hold NHC should not change roll"
+    );
+    Require(
+        std::abs(updated_pitch_rad - initial_pitch_rad) < 1e-6,
+        "yaw-only tilt-hold NHC should not change pitch"
+    );
+}
+
+void TestGnssCourseYawOnlyUpdateDoesNotPullVelocity() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_course_yaw_only_update = true;
+    config.enable_gnss_reacquisition = false;
+    config.gnss_course_max_hdop = 2.0;
+    config.gnss_course_update_speed_mps = 5.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    filter.Initialize(state);
+
+    // 先做一次纯传播，让速度误差和 yaw 误差之间产生协方差。
+    // 如果后面的 course 更新仍然走完整回灌，
+    // 那么它就有机会顺着这条协方差把速度也一起改掉。
+    ImuSample imu{};
+    imu.timestamp_ms = 100;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    const auto velocity_before = filter.state().velocity_ned_mps;
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 200;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{1000.0, 0.0, 0.0};
+    gnss.velocity_ned_mps = Vector3{5.0, 8.660254037844386, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 10;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+    const auto velocity_after = result.state.velocity_ned_mps;
+    const double yaw_after_rad = YawFromQuaternion(result.state.q_nb);
+
+    Require(
+        result.debug.gnss_course.attempted,
+        "gnss course update should be attempted in this smoke test"
+    );
+    Require(
+        result.debug.gnss_course.accepted,
+        "gnss course yaw-only update should be accepted in this smoke test"
+    );
+    Require(
+        result.note.find("yaw-only") != std::string::npos,
+        "gnss course note should indicate yaw-only update"
+    );
+    Require(
+        std::abs(velocity_after.x - velocity_before.x) < 1e-9,
+        "gnss course yaw-only update should not change north velocity"
+    );
+    Require(
+        std::abs(velocity_after.y - velocity_before.y) < 1e-9,
+        "gnss course yaw-only update should not change east velocity"
+    );
+    Require(
+        std::abs(yaw_after_rad) > 1e-3,
+        "gnss course yaw-only update should still change yaw"
+    );
+}
+
+}  // namespace
+
+int main() {
+    try {
+        TestStaticTiltUpdateReducesTiltError();
+        TestStaticTiltHardResetPreservesYaw();
+        TestGnssRecoveryWarmupSkipsEdgeFixes();
+        TestGnssRecoverySoftStartHoldsVelocityAndCourse();
+        TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis();
+        TestGnssRecoverySoftStartDoesNotLoosenPositionGate();
+        TestNhcAdaptiveNoiseRelaxesHighTurnConstraint();
+        TestNhcMotionGateSkipsHighTurnConstraint();
+        TestNhcOutageAwareInitialHoldSkipsEarlyOutage();
+        TestWheelLeverArmCompensationUsesVehicleReferenceForwardSpeed();
+        TestNhcDoesNotDriveTiltInYawOnlyTiltHoldMode();
+        TestGnssCourseYawOnlyUpdateDoesNotPullVelocity();
+        std::cout << "ins_fusion_core_smoke_tests: all checks passed\n";
+        return 0;
+    } catch (const std::exception& exception) {
+        std::cerr << "ins_fusion_core_smoke_tests: failure: " << exception.what() << '\n';
+        return 1;
+    }
+}

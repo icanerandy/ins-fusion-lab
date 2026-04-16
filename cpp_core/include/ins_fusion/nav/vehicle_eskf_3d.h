@@ -1,0 +1,782 @@
+#pragma once
+
+#include <Eigen/Core>
+
+#include "ins_fusion/core/types.h"
+
+namespace ins_fusion::nav {
+
+struct VehicleEskf3DConfig {
+    // 初始 z 轴陀螺零偏，默认先假设接近 0。
+    // 当前配置接口里仍然只单独暴露 z 轴初值，
+    // x/y 轴默认从 0 起步，后续由静止 ZARU 三轴一起收敛。
+    // 这样做是为了在升级到 3 轴 gyro bias 后，先尽量保持外部接口稳定。
+    double initial_gyro_bias_z_radps{0.0};
+
+    // 初始轮速比例因子，默认 1.0 表示“先相信当前轮速已经是标称量纲”。
+    // 实际车轮半径、标定误差、CAN 映射误差都会让它偏离 1，
+    // 但第一版以 1 为中心最自然，后续由 GNSS/轮速联合修正。
+    double initial_odo_scale{1.0};
+
+    // 单次传播允许的最大 dt，默认 0.1 s。
+    // 你的 IMU 日志大约是 50 Hz，正常 dt 约 0.02 s。
+    // 这里设成 0.1 s 是为了在掉样/时间戳抖动时避免一次传播跨太大，
+    // 否则线性化误差和协方差膨胀都会明显变差。
+    double max_prediction_dt_s{0.1};
+
+    // 轮速合理值上限，默认 80 km/h。
+    // 第一版只是做日志 sanity check，不追求覆盖所有高速场景。
+    // 这个阈值的作用是先挡住明显脏数据或解析错误，而不是最终业务上限。
+    double wheel_reject_speed_mps{80.0 / 3.6};
+
+    // 这个参数是早期 placeholder 时代留下来的位置 blend 系数。
+    // 现在主路径已经改成 Kalman 更新，后续可以删除；
+    // 先保留是为了避免影响已有接口和旧脚本。
+    double gnss_position_blend{0.35};
+
+    // 静止检测的轮速阈值，默认 0.2 m/s。
+    // 车辆停稳时轮速往往还有轻微抖动，设成绝对 0 会过严；
+    // 0.2 m/s 对车载日志是一个比较常见、工程上偏保守的起点。
+    double static_speed_threshold_mps{0.2};
+
+    // 静止检测时 ||a|-g| 的允许偏差，默认 0.25 m/s^2。
+    // 太小会把真实静止样本误判为动态，太大又会把低动态行驶段误吸进静止检测。
+    // 对低成本 IMU，这个量级通常能兼顾传感器噪声和轻微振动。
+    double static_accel_abs_error_mps2{0.25};
+
+    // 静止检测时 z 轴角速度阈值，默认 0.02 rad/s。
+    // 约等于 1.15 deg/s，足够过滤明显转弯，又不会对低成本陀螺太苛刻。
+    double static_gyro_threshold_radps{0.02};
+
+    // 局部重力模长，默认 9.81 m/s^2。
+    // 这里先不做地区重力精化，因为对当前车载短时定位收益很小。
+    double gravity_mps2{9.81};
+
+    // IMU 到车体系的固定安装滚转角，默认 0 rad。
+    // 这里定义的是“把 IMU 原始三轴向量旋转到车体系”所需的固定外参，
+    // 不是车辆真实姿态，也不是滤波器里要估计的 roll。
+    //
+    // 约定：
+    // 1. 先把原始 gyro / accel 看成在 IMU 自身坐标系下
+    // 2. 再通过这组固定安装角，转换到车体系
+    // 3. 转换后的结果，才会进入后续的姿态传播、静止检测和 ZARU
+    //
+    // 第一版先把它做成“固定配置量”，而不是一上来扩成安装角状态，
+    // 因为当前最需要先验证的是：
+    // “3D nominal 变差，到底是不是因为 IMU 轴向和车体系没对齐”。
+    double imu_to_vehicle_roll_rad{0.0};
+
+    // IMU 到车体系的固定安装俯仰角，默认 0 rad。
+    // 数值含义和上面的 roll 一样，三者组合后形成一个固定旋转矩阵。
+    double imu_to_vehicle_pitch_rad{0.0};
+
+    // IMU 到车体系的固定安装航向角，默认 0 rad。
+    // 这项尤其重要，因为即便通过静止重力对准能大致看出 tilt，
+    // IMU 平面内是否还绕重力方向转了一个角度，仍然会直接影响 yaw / wheel / NHC 的一致性。
+    double imu_to_vehicle_yaw_rad{0.0};
+
+    // 是否启用“车辆约束参考点”和 IMU/GNSS 点之间的轻量 lever-arm 补偿，默认 true。
+    //
+    // 这里要区分两个点：
+    // 1. IMU / 手机 / 平板自身所在的位置
+    // 2. 轮速和 NHC 更接近成立的“车辆约束参考点”
+    //
+    // 当前场景里，GNSS 和 IMU 往往都在手机/平板上，
+    // 但 wheel / NHC 的物理含义更像是在车体参考点上成立。
+    // 一旦设备装在支架上、离参考点有明显前后/左右/上下偏移，
+    // 转弯时就会出现一个额外的刚体转动速度项：
+    //   v_imu = v_ref + omega x r
+    //
+    // 如果完全不补这项，NHC 很容易把“支架偏置带来的假 lateral velocity”
+    // 误当成真实侧滑，从而把 yaw 往错误方向推。
+    //
+    // 这一版先不上安装杆臂状态估计，
+    // 只做一个固定几何补偿，优点是：
+    // - 结构轻
+    // - 很适合当前工程阶段
+    // - 后面也方便继续做离线扫参
+    bool enable_vehicle_reference_lever_arm_compensation{true};
+
+    // 车辆约束参考点到 IMU/设备点的前向偏移，单位 m，默认 0。
+    // 正值表示 IMU 在车辆参考点前方。
+    double vehicle_ref_to_imu_x_m{0.0};
+
+    // 车辆约束参考点到 IMU/设备点的右向偏移，单位 m，默认 0。
+    // 正值表示 IMU 在车辆参考点右侧。
+    double vehicle_ref_to_imu_y_m{0.0};
+
+    // 车辆约束参考点到 IMU/设备点的下向偏移，单位 m，默认 0。
+    // 正值表示 IMU 在车辆参考点下方。
+    double vehicle_ref_to_imu_z_m{0.0};
+
+    // 是否启用完整 3D nominal 姿态框架，默认 false。
+    // 当前真实日志已经表明：在 IMU 到车体系安装关系还没明确定义前，
+    // 直接把 roll/pitch/3D 旋转映射接进主链路，会显著拉坏 GNSS 接受率。
+    // 因此完整状态代码会保留，但默认仍走稳定的 yaw-only nominal 主链路。
+    bool enable_full_3d_nominal_attitude{false};
+
+    // 在启用 3D nominal 框架后，是否继续用 gyro x/y 积分传播 tilt，默认 false。
+    // 当前这批真实日志的一个核心发现是：
+    // 纯粹依赖低成本 MEMS 的 gyro x/y 长时间自由积分，很容易把 roll/pitch 积到错误姿态，
+    // 而当前车载系统又缺少持续稳定的 x/y 姿态外部观测去把它拉回来。
+    //
+    // 因此更务实的默认做法是：
+    // 1. yaw 仍然由 gyro z 正常传播
+    // 2. roll/pitch 默认保持当前 tilt
+    // 3. 只有在低动态门控通过时，再用重力参考慢慢修正 tilt
+    //
+    // 这样虽然不是“最纯粹的全 IMU 3D strapdown”，
+    // 但对当前低成本车载场景更稳定，也更符合工程先求能用的目标。
+    bool enable_xy_gyro_tilt_propagation{false};
+
+    // 是否启用低频重力调平辅助，默认 false。
+    // 这里保留开关，但不再默认打开。
+    //
+    // 原因是当前这批真实日志已经表明：
+    // 1. 对车辆来说，accel 向量里经常混有 longitudinal / lateral 动态分量
+    // 2. 即便加入 ||a|-g| 和角速度门控，低动态长直道上仍可能把“车辆实际加速度”误当成 tilt 参考
+    // 3. 在“yaw 正常传播 + tilt hold”的更保守 3D nominal 下，
+    //    关闭动态 tilt leveling 反而能得到更稳定的姿态与更高的 GNSS 接受率
+    //
+    // 因此默认策略改成：
+    // - 静止初始化和静止 re-level 仍然保留
+    // - 动态行驶中的连续 tilt leveling 由实验开关按需打开
+    bool enable_tilt_leveling{false};
+
+    // 允许参与低频调平的 ||a|-g| 门限，默认 0.15 m/s^2。
+    // 这一版把门限收得比最初更紧，原因是最新真实日志已经表明：
+    // 对当前这套低成本车载 IMU，如果把门限放到 0.5 m/s^2，
+    // 车辆正常加减速时也很容易被误判成“接近纯重力”，
+    // 进而把 longitudinal acceleration 错当成 tilt 参考，导致 roll/pitch 被拉偏。
+    // 0.15 m/s^2 虽然更保守，但对当前 3D 实验链路更稳。
+    double tilt_leveling_accel_abs_error_mps2{0.15};
+
+    // 允许参与低频调平的角速度范数门限，默认 0.05 rad/s。
+    // 这个门限同样比早期版本更严格。
+    // 工程意义是：只有在车辆角运动也足够平缓时，才允许用加速度计慢慢修正 tilt，
+    // 尽量避开转弯、并线、隧道口等动态更复杂的时段。
+    double tilt_leveling_gyro_abs_threshold_radps{0.05};
+
+    // 低频调平时间常数，默认 5 s。
+    // 数值越小，roll/pitch 越快被拉向重力方向；
+    // 数值越大，越接近纯陀螺传播。
+    // 在当前日志上，把时间常数从 3 s 放慢到 5 s 后，
+    // 可以减少“偶然通过门控的错误 tilt 观测”对姿态的瞬时拉拽。
+    double tilt_leveling_time_constant_s{5.0};
+
+    // 车体系侧向速度衰减时间常数，默认 0.5 s。
+    // 这是当前“更细致 nominal 传播”里的一个关键工程折中：
+    // 我们希望保留短时侧向速度，而不是像旧版本那样每步强行清零；
+    // 但也不希望低成本模型把某次短时侧偏一直记很久。
+    // 0.5 s 表示侧向速度可以在短时间内存在，但会比较快地回到 0 附近。
+    double lateral_velocity_decay_time_constant_s{0.5};
+
+    // 竖向速度衰减时间常数，默认 0.5 s。
+    // 当前场景是地面车辆，竖向速度更不应该长时间保留，
+    // 所以也采用同量级的快速衰减。
+    double vertical_velocity_decay_time_constant_s{0.5};
+
+    // 13 维误差状态初始标准差。
+    // 这些值不是“真值”，而是滤波器对初始不确定度的主观建模。
+
+    // 初始位置标准差 10 m：
+    // 适合当前 autonomous GNSS 起步，不假设高精度 RTK 初值。
+    double initial_position_std_m{10.0};
+
+    // 初始速度标准差 3 m/s：
+    // 允许起步前后存在较明显速度不确定性，但又不至于让协方差过大失控。
+    double initial_velocity_std_mps{3.0};
+
+    // 初始姿态标准差 20 deg：
+    // 第一版 roll/pitch/yaw 还没有完整高质量对准链，
+    // 所以这里故意设得偏松，让量测有足够空间来修正。
+    double initial_attitude_std_rad{20.0 * 3.14159265358979323846 / 180.0};
+
+    // 初始陀螺 bias 标准差 0.03 rad/s：
+    // 当前实现会把这个标准差同时用于 x/y/z 三轴 gyro bias。
+    // 对低成本 MEMS 属于偏保守设置，目的是承认“姿态传播的慢变误差源一开始并不确定”。
+    double initial_bgz_std_radps{0.03};
+
+    // 初始轮速比例因子标准差 0.05：
+    // 相当于允许约 5% 的尺度误差，对未经精标的车载轮速是合理起点。
+    double initial_odo_scale_std{0.05};
+
+    // 离散传播过程噪声标准差。
+    // 它们控制“在没有量测时，滤波器愿意让哪些状态随时间变得更不确定”。
+
+    // 位置过程噪声 0.05 m：
+    // 位置本身主要通过速度积分传播，这里只给一个较小的附加扩散。
+    double process_position_std_m{0.05};
+
+    // 速度过程噪声 0.30 m/s：
+    // 车速变化、轮胎打滑、简化模型误差都会先体现到速度层，所以这里比位置大得多。
+    double process_velocity_std_mps{0.30};
+
+    // 姿态过程噪声 0.01 rad：
+    // 第一版只真正反馈 yaw，但仍需要允许姿态误差随时间缓慢扩散。
+    double process_attitude_std_rad{0.01};
+
+    // 陀螺 bias 随机游走 0.001 rad/s：
+    // 当前实现会把这个量级用于 x/y/z 三轴 gyro bias。
+    // 表示 bias 是慢变量，不希望它跳得太快，但也不能完全冻结。
+    double process_bgz_std_radps{0.001};
+
+    // 轮速比例因子随机游走 1e-4：
+    // 默认认为尺度因子在单次回放中变化极慢，除非后续验证发现轮胎工况变化很强。
+    double process_odo_scale_std{1e-4};
+
+    // 第一版量测噪声标准差。
+    // 原则是：先按“autonomous GNSS + 低成本 MEMS + 车载轮速”保守建模。
+
+    // GNSS 位置标准差 10 m：
+    // 针对当前这批 autonomous fix 实测日志，5 m 会明显偏乐观，
+    // 很容易在城市环境或隧道口附近把 GNSS 位置创新放大到过严门控。
+    // 先把默认值抬到 10 m，更符合低成本车载自主定位解的现实波动。
+    double gnss_position_std_m{10.0};
+
+    // GNSS 速度标准差 1.5 m/s：
+    // 先把它当成可用但不算特别强的速度约束，避免过度相信 NMEA 导出的速度。
+    double gnss_velocity_std_mps{1.5};
+
+    // GNSS course 伪航向量测标准差 10 deg：
+    // 必须明确：course over ground 不是严格车体 heading。
+    // 但在车速足够高、GNSS 状态正常时，它依然是非常有价值的航向参考。
+    // 这里故意设得比高质量 heading 观测更松，强调“可用但不能无脑重信”。
+    double gnss_course_std_rad{10.0 * 3.14159265358979323846 / 180.0};
+
+    // 是否把 GNSS course 更新限制成“只修 yaw”的工程模式，默认 true。
+    // 这是针对当前真实日志里一个非常具体的问题：
+    // 1. course over ground 的语义本质上是“运动方向”
+    // 2. 它适合拿来给 yaw 提供参考
+    // 3. 但不适合顺着协方差直接去拉速度、位置或 bias
+    //
+    // 当前日志已经表明：
+    // - 如果让 course 走完整 Kalman 误差回灌，
+    //   它会在恢复窗口里通过姿态-速度耦合把横向速度拉出明显尖峰
+    //
+    // 因此默认策略改成：
+    // - course 仍然保留 NIS 门控
+    // - 仍然更新 yaw 协方差
+    // - 但状态修正只作用在 dtheta_z / yaw 这一维
+    bool enable_gnss_course_yaw_only_update{true};
+
+    // 轮速标准差 0.5 m/s：
+    // 既体现轮速是隧道内核心观测，又保留打滑、量化误差和时间不同步带来的不确定性。
+    double wheel_speed_std_mps{0.5};
+
+    // 静止零速量测标准差 0.05 m/s：
+    // 停车时希望速度被比较强地拉向 0，但仍给一点数值弹性避免过硬。
+    double static_velocity_std_mps{0.05};
+
+    // 静止时 gyro bias 伪量测标准差 0.01 rad/s：
+    // 升级到三轴陀螺静止观测后，x/y 轴上的安装误差、振动和低成本 MEMS 噪声会更明显。
+    // 因此这里不能再沿用过去只看 z 轴时那种特别硬的量测建模。
+    double static_gyro_bias_std_radps{0.01};
+
+    // 是否启用“静止 tilt 伪量测”更新，默认 true。
+    // 这是本轮新增的关键补充：
+    // 1. 车辆静止时，加速度计方向基本就是重力方向
+    // 2. 因而 roll / pitch 在静止窗口里是可观的
+    // 3. 用 KF 伪量测去修 tilt，比直接把四元数硬重置到重力方向更一致
+    //
+    // 工程意义：
+    // - 它会走创新、NIS 和协方差
+    // - 方便离线看“静止调平是否真的被接受”
+    // - 也更适合后面继续扩成“低动态 tilt 伪量测”
+    bool enable_static_tilt_update{true};
+
+    // 静止 tilt 伪量测标准差，默认 3 deg。
+    // 不把它设得特别小，是因为当前 IMU 是低成本 MEMS，
+    // 即便车辆静止，accel 里仍可能混有振动、安装残差和量化噪声。
+    // 3 deg 的量级表示：
+    // - 静止重力方向很有价值
+    // - 但它依然只是“较强约束”，不是绝对真值
+    double static_tilt_std_rad{3.0 * 3.14159265358979323846 / 180.0};
+
+    // 静止 tilt 伪量测的 NIS 门限，默认 16。
+    // 这里用和其它单/低维量测同量级的保守门槛，
+    // 目的是避免安装关系暂时不准、或者静止误检时，错误 tilt 量测直接把姿态拉坏。
+    double static_tilt_nis_gate{16.0};
+
+    // 是否在静止窗口里保留旧版“硬重置 tilt 到重力方向”的逻辑，默认 false。
+    // 默认关闭的原因是：
+    // 1. 硬重置不经过协方差和门控
+    // 2. 一旦安装关系或静止判定有误，会直接把姿态掰到错误方向
+    // 3. 现在已经有更一致的 static tilt KF 更新可用
+    //
+    // 仍然保留开关，是为了方便和旧结果做 A/B 对照。
+    bool enable_static_tilt_hard_reset{false};
+
+    // 是否在静止窗口里，对三轴 gyro bias 额外做一次低通回拉，默认 false。
+    // 这一项目前保留为实验开关，而不是默认策略。
+    // 原因是它在最新日志上并没有稳定改善 3D 姿态，反而可能把部分异常窗口拉长。
+    // 因此代码会保留，便于后续继续实验，但默认不进入主路径。
+    bool enable_static_gyro_bias_blend{false};
+
+    // 静止窗口里的 gyro bias 低通回拉系数，默认 0.05。
+    // 数值越大，bias 越快被拉回当前静止实测 gyro；
+    // 数值越小，越接近“只相信 Kalman 本身”的慢调整。
+    // 0.05 在当前日志上属于比较温和的工程折中。
+    double static_gyro_bias_blend_alpha{0.05};
+
+    // NHC 横向速度标准差，默认 0.20 m/s。
+    // 非完整约束的核心假设是：正常车载行驶时，车体侧向速度接近 0。
+    // 这里不把它设成绝对 0，而是给一个小但非零的标准差，
+    // 留出轮胎侧偏、转弯时的小滑移和模型简化误差空间。
+    double nhc_lateral_velocity_std_mps{0.20};
+
+    // NHC 竖向速度标准差，默认 0.10 m/s。
+    // 当前场景以地面车辆为主，竖向速度通常更接近 0，
+    // 所以比横向速度约束更强一点。
+    double nhc_vertical_velocity_std_mps{0.10};
+
+    // 是否启用“高动态 NHC 自适应降权”，默认 true。
+    //
+    // 当前真实日志已经说明：
+    // - 车辆转弯或高动态时，NHC 仍然强行把 lateral / vertical 速度往 0 压
+    // - 这会把姿态和速度一起往错误方向推，随后又和 GNSS velocity / course 冲突
+    //
+    // 因此这里不再把 NHC 当作“永远同样可信”的硬约束，
+    // 而是在高转弯率 / 高横向加速度时自动放松它。
+    //
+    // 大白话：
+    // - 直行时，NHC 可以说话大声一点
+    // - 转弯或动态大时，NHC 也要学会闭嘴一点
+    bool enable_nhc_adaptive_noise{true};
+
+    // 当车体系 z 轴角速度达到这个参考值时，开始明显放松 NHC，默认 0.03 rad/s。
+    // 大约是 1.7 deg/s，属于“已经有持续转弯趋势”的量级。
+    double nhc_adaptive_gyro_z_ref_radps{0.03};
+
+    // 当车体系横向加速度达到这个参考值时，开始明显放松 NHC，默认 0.8 m/s^2。
+    // 它不是“急打方向”的极端门限，而是较温和地提醒：
+    // 当前车可能已经不是理想的零侧滑/零竖向扰动状态。
+    double nhc_adaptive_lateral_accel_ref_mps2{0.8};
+
+    // NHC 自适应降权允许的最大噪声放大倍数，默认 8 倍。
+    // 这样做不是为了完全关掉 NHC，而是为了防止它在坏工况下仍然过硬。
+    double nhc_adaptive_noise_scale_max{8.0};
+
+    // 是否启用 NHC 的“高动态硬门控”，默认 true。
+    //
+    // 当前手机/平板支架安装场景下，一个非常现实的问题是：
+    // 设备并不一定在车辆质心附近，转弯时会带出明显的附加运动分量。
+    // 这时如果还把“车体系横向速度≈0”当成强约束持续硬用，
+    // 它就可能把 yaw 往错误方向推。
+    //
+    // 所以这一层保护的思路是：
+    // - 低动态、接近直行时：允许 NHC 参与修正
+    // - 转弯率或横向加速度明显起来时：直接先跳过 NHC
+    //
+    // 大白话：
+    // - NHC 更适合在“车走得比较规矩”的时候说话
+    // - 车在拐弯、动态复杂时，先别让它乱指挥
+    bool enable_nhc_motion_gate{true};
+
+    // NHC 高动态硬门控的车体系 z 轴角速度阈值，默认 0.03 rad/s。
+    // 大约 1.7 deg/s，已经足够说明车辆不再处于“近似直行”的低动态窗口。
+    //
+    // 这个值比早期 0.05 rad/s 更保守，
+    // 是因为最新短时中断统计已经表明：
+    // 对当前手机/平板支架安装场景，转弯早期就继续硬用 NHC，
+    // 比“不用 NHC”更容易把 yaw 慢慢推偏。
+    double nhc_motion_gate_max_gyro_z_radps{0.03};
+
+    // NHC 高动态硬门控的车体系横向加速度阈值，默认 0.3 m/s^2。
+    // 这同样比早期 0.5 m/s^2 更保守。
+    //
+    // 工程含义很直接：
+    // - 只有车体横向动态真的很小，才认为“零侧向速度”近似可靠
+    // - 一旦横向动态冒头，就先把 NHC 收住
+    //
+    // 这样虽然会减少 NHC 的触发次数，
+    // 但对当前短时 GNSS outage 目标更合适：
+    // 宁可少介入，也不要在转弯里把 yaw 推错。
+    double nhc_motion_gate_max_lateral_accel_mps2{0.3};
+
+    // 是否在“GNSS 仍然有效”时，把 NHC 的横向约束额外放松，默认 true。
+    //
+    // 这一步主要是为了保住短 outage 的前缘：
+    // - GNSS 正常时，yaw 已经有 GNSS velocity / course 在帮忙
+    // - 这时如果 NHC 横向约束也很强，它反而可能把起点姿态慢慢推偏
+    // - 一旦随后进入 5/10 s outage，这个偏差就会直接带进预测窗口
+    //
+    // 大白话：
+    // - GNSS 在线的时候，NHC 横向通道先别太抢戏
+    // - GNSS 真断了，再让它逐步接手
+    bool enable_nhc_relax_lateral_when_gnss_available{true};
+
+    // 当 GNSS 仍然有效时，NHC 横向通道额外放大的噪声倍数，默认 40 倍。
+    // 这里故意只放松 lateral，不放松 vertical：
+    // - vertical 约束通常比较安全
+    // - lateral 更容易通过 yaw 耦合把状态带偏
+    //
+    // 40 倍看起来比较大，但它对应的是当前这套工程判断：
+    // GNSS 健康时，横向 NHC 基本退到“很轻的辅助角色”。
+    // 这样更有利于保住 5/10 s 短 outage 的起点状态。
+    double nhc_lateral_noise_scale_when_gnss_available{40.0};
+
+    // 是否启用“GNSS outage 初期先收住 NHC、随后再慢慢放开”的保护，默认 true。
+    //
+    // 当前真实数据已经说明：
+    // - 刚失去 GNSS 的前几秒，滤波器往往还保留着上一段转弯/并线的动态痕迹
+    // - 这时立刻让 NHC 全力介入，常常会在最敏感的短时窗口里把 yaw 推偏
+    //
+    // 所以这里把 NHC 再做成一个“随 outage 时间演化”的约束：
+    // 1. outage 刚开始：先别急着用
+    // 2. outage 持续一段时间后：逐步恢复到正常权重
+    //
+    // 大白话：
+    // - GNSS 刚断的时候，我们先让 NHC 冷静一点
+    // - 等进入更稳定的纯 DR 阶段，再让它慢慢帮忙
+    bool enable_nhc_outage_aware_gate{true};
+
+    // GNSS outage 开始后，前多少秒完全跳过 NHC，默认 5 s。
+    // 这正好覆盖你最关心的“短隧道前几秒最容易被带偏”的窗口。
+    double nhc_outage_initial_hold_s{5.0};
+
+    // 在 initial hold 结束后，额外再用多少秒把 NHC 噪声从“放大状态”平滑收回正常值，默认 10 s。
+    // 这能避免从“完全不用”一下子跳到“全力介入”。
+    double nhc_outage_noise_ramp_s{10.0};
+
+    // outage-aware 保护开始放开时的额外噪声放大倍数，默认 4 倍。
+    // 也就是在 hold 结束后的第一刻，NHC 仍然先轻声说话，再逐步恢复。
+    double nhc_outage_initial_noise_scale{4.0};
+
+    // NIS 门限。
+    // 本质是“创新相对协方差来说大到什么程度时拒绝更新”。
+
+    // 3 维位置量测门限默认 50：
+    // 配合上面的 10 m 自主定位噪声，能明显降低“刚出现 20~40 m GNSS 跳变就彻底失锁”的风险。
+    // 如果后续切到更高质量 GNSS，或者引入 RTK / 更严格质量判定，再收紧更合适。
+    double gnss_position_nis_gate{50.0};
+
+    // 3 维速度量测同样先用 25，避免因为速度噪声建模不准而大量误拒。
+    double gnss_velocity_nis_gate{25.0};
+
+    // 单维 course 伪航向量测先用 16，大约对应 4 sigma。
+    // 第一版先偏保守，让它在明显可用时参与修正 yaw，
+    // 同时避免把低成本 GNSS 的瞬时航迹角抖动直接硬塞进姿态。
+    double gnss_course_nis_gate{16.0};
+
+    // 单维轮速量测先用 16，大约对应 4 sigma 量级，够保守。
+    double wheel_speed_nis_gate{16.0};
+
+    // 静止零速门限 25：
+    // 先保证 ZUPT 易于触发，后续再根据误报情况收紧。
+    double static_velocity_nis_gate{25.0};
+
+    // 静止 gyro bias 门限 25：
+    // 当前静止陀螺更新已经升级成三轴联合量测，
+    // 不再是过去那个只看 z 轴的单维 NIS。
+    // 因此这里把默认门限放宽到和 3 维零速更新同量级，更符合实际统计尺度。
+    double static_gyro_nis_gate{25.0};
+
+    // 2 维 NHC 门限默认 16：
+    // 先按约 4 sigma 量级做保守门控，避免把急转或强侧滑工况硬塞进约束。
+    double nhc_nis_gate{16.0};
+
+    // 用 GNSS 速度方向初始化 yaw 的最低速度，默认 3 m/s。
+    // 低于这个速度时 course over ground 很容易乱跳，不适合直接拿来初始化 heading。
+    double gnss_course_init_speed_mps{3.0};
+
+    // 主运行阶段允许启用 GNSS course 伪航向更新的最低速度，默认 5 m/s。
+    // 这个阈值比初始化阈值更高，是因为运行中一旦把 course 当作 yaw 参考，
+    // 需要更强的把握来避免低速工况下的航迹角乱跳。
+    double gnss_course_update_speed_mps{5.0};
+
+    // GNSS course 更新允许的最大 HDOP，默认 1.5。
+    // 这个门限不是“绝对真理”，只是第一版用于保护航向更新的保守门槛。
+    // HDOP 明显偏大时，即便位置还能勉强用，也不一定适合拿 course 去修 yaw。
+    double gnss_course_max_hdop{1.5};
+
+    // 是否启用“GNSS 恢复预热”门控，默认 true。
+    // 这是本轮新增的工程保护：
+    // 1. 一长段 useful=false 之后，第一帧 useful=true 往往还处在恢复边缘
+    // 2. 这时如果直接把位置/速度量测送进滤波器，容易把边缘抖动误当真值
+    // 3. 因此先要求连续几帧“质量还过得去”的 useful fix，再重新放开 GNSS 位置更新
+    //
+    // 大白话：
+    // - GNSS 刚冒头时，先观望两眼
+    // - 确认不是飘点，再让它真正参与组合导航
+    bool enable_gnss_recovery_warmup{true};
+
+    // GNSS 恢复预热要求的连续稳定 fix 数，默认 2。
+    // 为什么不是 1：
+    // - 1 帧太容易把隧道口边缘漂点放进来
+    //
+    // 为什么不是更大的 4~5：
+    // - 当前日志大致是 1 Hz GNSS
+    // - 如果要求太多帧，会把恢复后的重连时间拖得太久
+    //
+    // 所以先取 2，作为“先挡掉第一帧边缘点，但又不过分拖慢恢复”的工程折中。
+    int gnss_recovery_good_fix_count_threshold{2};
+
+    // GNSS 恢复预热里，认为 fix 质量“还过得去”的最大 HDOP，默认 3.0。
+    // 这个值故意比 course / reacquire 的阈值更松：
+    // - 预热只是判断“能不能开始重新相信 GNSS 位置”
+    // - 它不是直接拿来做硬重捕获重置
+    //
+    // 对当前 autonomous fix 车载日志来说，3.0 能挡住明显偏弱的边缘恢复点，
+    // 但又不会把大部分普通城市环境 fix 都拒掉。
+    double gnss_recovery_max_hdop{3.0};
+
+    // GNSS 恢复预热里要求的最少卫星数，默认 7。
+    // 这个值同样比真正的 gnss_reacquire_min_satellites 稍微宽一点，
+    // 用意是：
+    // - 先用一个不那么激进的条件判断“GNSS 有没有恢复到基本可用”
+    // - 真正做重捕获硬重置时，再用更严的阈值
+    int gnss_recovery_min_satellites{7};
+
+    // 是否启用“GNSS 恢复软启动”，默认 true。
+    //
+    // 这一层保护和“恢复预热”不是一回事：
+    // 1. 恢复预热解决的是“第一帧 useful=true 先别急着进滤波器”
+    // 2. 恢复软启动解决的是“即便预热结束了，刚放开的第一帧也别一下子太猛”
+    //
+    // 当前真实日志里最典型的问题就是：
+    // - 长时间 GNSS 无效后，第一批恢复帧虽然已经 useful=true 且 HDOP/卫星数过关
+    // - 但它们仍可能带着边缘抖动
+    // - 如果此时直接按正常权重接 position + velocity，
+    //   会通过协方差把速度和轨迹一起拽出单帧尖峰
+    //
+    // 因此默认策略是：
+    // - 第一帧“真正放行”的位置量测先减弱一点
+    // - GNSS velocity / course 再额外晚一帧放开
+    bool enable_gnss_recovery_soft_start{true};
+
+    // 恢复预热刚结束后，第一帧 GNSS 位置标准差放大倍数，默认 3 倍。
+    //
+    // 这不是说第一帧位置完全不能用，而是承认它“能用，但不该和稳定期同权重”。
+    // 取 3 倍的含义是：
+    // - 允许它开始把位置往 GNSS 方向拉回
+    // - 但不要一帧就强行把状态拉死
+    double gnss_recovery_first_fix_position_std_scale{3.0};
+
+    // 恢复预热结束后，额外再等待多少帧稳定 fix，才放开 GNSS 速度更新。
+    // 默认 1，表示：
+    // - 第一帧只先放位置
+    // - 第二帧开始才重新允许 GNSS velocity 进滤波器
+    //
+    // 这么做的原因很直接：
+    // - 当前数据里最明显的恢复窗口尖峰，主嫌疑已经收敛到 position + velocity 联合接入
+    // - 所以先把 velocity 慢半拍放开，更稳也更容易调试
+    int gnss_recovery_velocity_hold_fix_count{1};
+
+    // 恢复预热结束后，额外再等待多少帧稳定 fix，才放开 GNSS course 伪航向更新。
+    // 默认同样取 1。
+    //
+    // 虽然当前主问题已经不再是 course 本身，
+    // 但既然第一帧恢复点本来就还带着边缘不稳定，那就让 course 一起慢半拍。
+    int gnss_recovery_course_hold_fix_count{1};
+
+    // 如果恢复后的第一帧位置 NIS 已经很小，就提前放开 velocity / course，默认阈值 4。
+    //
+    // 这个阈值的工程含义是：
+    // - 位置量测不仅“没被拒”
+    // - 而且它和当前预测位置还相当一致
+    //
+    // 这时如果继续把 velocity / course 强行按住，
+    // 反而可能造成“位置改了，但速度方向还没一起纠正”，
+    // 最终在车体系里表现成一帧很大的横向速度。
+    //
+    // 因此默认策略改成：
+    // - 第一帧恢复点若位置 NIS 很低，就允许 velocity / course 直接跟进
+    // - 只有那些“虽然过门了，但不算特别稳”的恢复点，才继续慢半拍
+    double gnss_recovery_release_velocity_course_position_nis_threshold{4.0};
+
+    // NHC 启用的最低前向速度，默认 1.5 m/s。
+    // 车速太低时，侧向速度近似 0 这个约束对 yaw 的信息量很弱，
+    // 反而容易把停车和低速抖动误当成有意义的约束。
+    double nhc_min_speed_mps{1.5};
+
+    // NHC 最小更新间隔，默认 0.1 s。
+    // 当前 IMU 频率大约 50 Hz，如果每个 IMU tick 都做一次 NHC，
+    // 很容易在同一段近似相同的信息上反复更新，把协方差压得过小。
+    // 先把 NHC 节流到 10 Hz，是一个更稳妥的工程起点。
+    double nhc_min_update_interval_s{0.1};
+
+    // 是否启用 GNSS 重捕获策略，默认 true。
+    // 这是专门针对“隧道出来后 GNSS 已经恢复，但由于轨迹已经漂远，
+    // 导致位置 NIS 一直过大、后续所有 GNSS 都接不回来”的工程死锁问题。
+    // 第一版默认打开，因为当前项目目标就是优先提升 GNSS 中断后的重连能力。
+    bool enable_gnss_reacquisition{true};
+
+    // 在允许执行 GNSS 重捕获前，至少要累计多少次位置 NIS 拒绝，默认 3 次。
+    // 这样做是为了避免对单个离群点或瞬时跳点过度反应。
+    // 设成 3 的含义是：先确认“这不是偶发拒绝，而是已经进入长时失锁状态”。
+    int gnss_reacquire_reject_count_threshold{3};
+
+    // 在真正执行重捕获前，至少要连续看到多少个“高质量 GNSS 候选”，默认 3 次。
+    // 这相当于要求 GNSS 连续稳定几帧，再允许把状态硬拉回 GNSS。
+    // 对当前 1 Hz 左右的 GNSS 日志来说，3 次大约对应 3 秒，属于偏保守但可接受的等待时间。
+    int gnss_reacquire_candidate_count_threshold{3};
+
+    // GNSS 重捕获候选的最低速度阈值，默认 3 m/s。
+    // 原因是低速时 course over ground 很不稳定，速度方向也不适合拿来重置 yaw。
+    // 这里沿用和 yaw 初始化接近的速度门槛，避免把停车抖动误判成可靠重捕获机会。
+    double gnss_reacquire_min_speed_mps{3.0};
+
+    // GNSS 重捕获候选允许的最大 HDOP，默认 1.5。
+    // 比位置更新本身更严格，因为重捕获是“硬重连”，风险比普通 Kalman 更新更高。
+    // 当前这批日志里 useful fix 的 HDOP 基本在 0.5~0.9，1.5 足够保守。
+    double gnss_reacquire_max_hdop{1.5};
+
+    // GNSS 重捕获候选要求的最少卫星数，默认 8。
+    // 当前日志里 useful fix 几乎都在 11~12 颗，这个阈值主要用于挡住边缘弱解。
+    int gnss_reacquire_min_satellites{8};
+
+    // 执行 GNSS 重捕获后是否重置协方差，默认 true。
+    // 重连之后如果继续沿用“已经发散很久”的旧协方差，后续门控常常还是会不稳定。
+    // 这里先选择更务实的做法：状态拉回 GNSS 后，把协方差也恢复到默认初始量级。
+    bool gnss_reacquire_reset_covariance{true};
+
+    // 是否在 GNSS course 被拒时，对 yaw 协方差做自适应膨胀，默认 true。
+    // 当前版本最大的现实问题不是“没有航向参考”，而是“明明有 course 参考，
+    // 但滤波器对自己当前 yaw 过于自信，导致 course 连续几秒都进不来”。
+    // 这一项的目标不是直接改状态，而是先承认 yaw 可能已经错了，
+    // 给后续 1~2 帧 course 更新重新接入滤波器的机会。
+    bool enable_gnss_course_reject_yaw_inflation{true};
+
+    // 当 GNSS course 被拒后，yaw 方差至少膨胀到对应 35 deg 标准差，默认 35 deg。
+    // 这个值看起来偏大，但它只会在“高质量 course 已经明确指出当前 yaw 可能错了，
+    // 且当前 course 更新又因为滤波器过度自信而被拒”时才触发。
+    // 基于当前这批真实日志回放，15~20 deg 仍然偏保守，
+    // 很多急转窗口还是要拖到 GNSS 重捕获硬拉回；
+    // 提到 35 deg 后，能更早重新接入 course，同时没有观察到明显的坏点误接入。
+    double gnss_course_reject_inflate_min_yaw_std_rad{
+        35.0 * 3.14159265358979323846 / 180.0
+    };
+
+    // 轮速比例因子的下界 0.8，上界 1.2。
+    // 相当于允许 20% 的尺度变化，先防止滤波数值发散到物理上明显不合理的区域。
+    double min_odo_scale{0.8};
+    double max_odo_scale{1.2};
+};
+
+class VehicleEskf3D {
+public:
+    static constexpr int kErrorStateDim = static_cast<int>(core::kVehicleEskfErrorStateDim);
+
+    using ErrorVector = Eigen::Matrix<double, kErrorStateDim, 1>;
+    using ErrorMatrix = Eigen::Matrix<double, kErrorStateDim, kErrorStateDim>;
+
+    // 本文件所有 Jacobian 都严格使用下面这套误差状态顺序：
+    //
+    // [ dp_n, dp_e, dp_d,
+    //   dv_n, dv_e, dv_d,
+    //   dtheta_x, dtheta_y, dtheta_z,
+    //   dbg_x, dbg_y, dbg_z,
+    //   ds_odo ]
+    //
+    // 这一版已经升级为完整 3D 姿态误差 + 3 轴陀螺 bias。
+    // 这样做的直接收益是：
+    // 1. roll/pitch 不再被硬锁在 0
+    // 2. 车体系速度和导航系速度之间的映射可以真正走 3D 旋转
+    // 3. 静止 ZARU 可以同时约束三轴 gyro bias
+    enum ErrorStateIndex : int {
+        kPosN = 0,
+        kPosE = 1,
+        kPosD = 2,
+        kVelN = 3,
+        kVelE = 4,
+        kVelD = 5,
+        kThetaX = 6,
+        kThetaY = 7,
+        kThetaZ = 8,
+        kBiasGx = 9,
+        kBiasGy = 10,
+        kBiasGz = 11,
+        kOdoScale = 12,
+    };
+
+    explicit VehicleEskf3D(VehicleEskf3DConfig config = {});
+
+    void Reset();
+    void Initialize(const core::NominalState3D& initial_state);
+    void SetGnssAvailability(bool available, std::int64_t timestamp_ms);
+
+    core::ReplayStepResult Predict(const core::ImuSample& imu_sample);
+    core::ReplayStepResult UpdateWheelSpeed(const core::WheelSpeedSample& wheel_sample);
+    core::ReplayStepResult UpdateGnssPosition(const core::LocalGnssMeasurement& gnss);
+    core::ReplayStepResult UpdateNhcConstraint(
+        std::int64_t timestamp_ms,
+        const core::WheelSpeedSample& wheel_sample,
+        const core::ImuSample& imu_sample
+    );
+    core::ReplayStepResult UpdateStaticConstraint(
+        const core::ImuSample& imu_sample,
+        const core::WheelSpeedSample& wheel_sample
+    );
+
+    // 离线调试/分叉回放专用接口：
+    // 允许外部把一份已经保存下来的协方差快照重新塞回滤波器。
+    //
+    // 主要用途不是在线业务主链，而是：
+    // 1. Python 里从某个时刻复制一个滤波器分支
+    // 2. 临时关闭 GNSS，模拟 5/10/20/30 s 中断
+    // 3. 再拿窗口末端真值 GNSS 去评估漂移
+    //
+    // 大白话：
+    // - 只拷 nominal state 还不够
+    // - 协方差也得一起拷，分叉出来的滤波器才和原现场一致
+    void SetCovariance(const ErrorMatrix& covariance);
+
+    [[nodiscard]] const core::NominalState3D& state() const;
+    [[nodiscard]] const VehicleEskf3DConfig& config() const;
+    [[nodiscard]] bool initialized() const;
+    [[nodiscard]] double current_forward_speed_mps() const;
+    [[nodiscard]] const ErrorMatrix& covariance() const;
+
+private:
+    void ResetCovariance();
+    void PropagateCovariance(double dt_s);
+    void ApplyErrorCorrection(const ErrorVector& dx);
+    void ResetGnssReacquisitionCounters();
+    void ResetGnssRecoveryWarmupState();
+    bool IsGnssRecoveryStableFix(const core::LocalGnssMeasurement& gnss) const;
+    bool IsGnssReacquisitionCandidate(const core::LocalGnssMeasurement& gnss) const;
+    void ApplyGnssReacquisitionReset(const core::LocalGnssMeasurement& gnss);
+    void MarkGnssOutageStart(std::int64_t timestamp_ms);
+    void ClearGnssOutage(std::int64_t timestamp_ms);
+    [[nodiscard]] double CurrentGnssOutageDurationS(std::int64_t timestamp_ms) const;
+    [[nodiscard]] core::ImuSample TransformImuSampleToVehicleFrame(
+        const core::ImuSample& imu_sample
+    ) const;
+    [[nodiscard]] Eigen::Vector3d CorrectedBodyAngularRateRadps(
+        const core::ImuSample& imu_body_sample
+    ) const;
+    [[nodiscard]] Eigen::Vector3d VehicleReferenceVelocityFromImuPoint(
+        const Eigen::Vector3d& body_velocity_at_imu_mps,
+        const Eigen::Vector3d& body_angular_rate_radps
+    ) const;
+    [[nodiscard]] Eigen::Matrix3d LeverArmBiasJacobian() const;
+    void SyncBodyVelocityFromNominal();
+    void SyncNominalVelocityFromBody();
+    void FillCovarianceDiag(std::array<double, core::kVehicleEskfErrorStateDim>* output) const;
+    void FinalizeDebugRecord(
+        core::ReplayStepResult* result,
+        std::int64_t timestamp_ms,
+        core::ReplayEventKind event_kind
+    ) const;
+
+    VehicleEskf3DConfig config_{};
+    core::NominalState3D state_{};
+    Eigen::Matrix3d imu_to_vehicle_rotation_{Eigen::Matrix3d::Identity()};
+    Eigen::Vector3d vehicle_ref_to_imu_lever_arm_m_{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d last_body_angular_rate_radps_{Eigen::Vector3d::Zero()};
+    double body_forward_speed_mps_{0.0};
+    double body_lateral_speed_mps_{0.0};
+    double body_vertical_speed_mps_{0.0};
+    ErrorMatrix covariance_{ErrorMatrix::Identity()};
+    int consecutive_gnss_position_rejects_{0};
+    int consecutive_gnss_reacquire_candidates_{0};
+    int consecutive_gnss_recovery_stable_fixes_{0};
+    bool last_gnss_fix_useful_{false};
+    bool gnss_outage_active_{false};
+    std::int64_t gnss_outage_start_timestamp_ms_{0};
+    std::int64_t last_effective_gnss_timestamp_ms_{0};
+    std::int64_t last_nhc_attempt_timestamp_ms_{0};
+};
+
+}  // namespace ins_fusion::nav
