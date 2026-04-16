@@ -1131,6 +1131,7 @@ def plot_window_panels(
     start_time_s: float,
     end_time_s: float,
     title_prefix: str = "",
+    marker_times_s: list[tuple[float, str, str]] | None = None,
 ):
     """画单个异常时间窗的局部诊断图。
 
@@ -1392,5 +1393,39 @@ def plot_window_panels(
     axes[2, 1].set_ylim(-0.1, 1.2)
     axes[2, 1].grid(True, alpha=0.3)
     axes[2, 1].legend()
+
+    # 如果调用方给了关键时刻标记，就把这些时刻画到所有时间轴子图上。
+    # 这样看局部窗口时，可以很直观地知道：
+    # 1. 失锁是从哪一刻开始的
+    # 2. 参考终点或重捕获点落在窗口里的什么位置
+    if marker_times_s:
+        time_axes = [
+            yaw_axis,
+            speed_axis,
+            axes[1, 0],
+            axes[1, 1],
+            axes[2, 0],
+            axes[2, 1],
+        ]
+        for marker_time_s, marker_label, marker_color in marker_times_s:
+            for axis in time_axes:
+                axis.axvline(
+                    x=marker_time_s,
+                    color=marker_color,
+                    linestyle="--",
+                    alpha=0.75,
+                    linewidth=1.0,
+                )
+
+            yaw_axis.annotate(
+                marker_label,
+                xy=(marker_time_s, 1.01),
+                xycoords=("data", "axes fraction"),
+                xytext=(4, 0),
+                textcoords="offset points",
+                color=marker_color,
+                fontsize=9,
+                weight="bold",
+            )
 
     return figure

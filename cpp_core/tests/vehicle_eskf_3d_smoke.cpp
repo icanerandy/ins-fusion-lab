@@ -769,6 +769,31 @@ void TestWheelLeverArmCompensationUsesVehicleReferenceForwardSpeed() {
     );
 }
 
+void TestDefaultWheelSanityThresholdAllowsHighwaySpeed() {
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    VehicleEskf3D filter{config};
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 25.0;
+
+    const auto result = filter.UpdateWheelSpeed(wheel);
+
+    Require(
+        !result.flags.measurement_rejected,
+        "default wheel sanity threshold should not reject 25 m/s highway speed"
+    );
+    Require(
+        result.debug.wheel_speed.accepted,
+        "uninitialized filter should cache highway-speed wheel sample instead of rejecting it"
+    );
+}
+
 void TestNhcDoesNotDriveTiltInYawOnlyTiltHoldMode() {
     using ins_fusion::core::ImuSample;
     using ins_fusion::core::NominalState3D;
@@ -943,6 +968,7 @@ int main() {
         TestNhcMotionGateSkipsHighTurnConstraint();
         TestNhcOutageAwareInitialHoldSkipsEarlyOutage();
         TestWheelLeverArmCompensationUsesVehicleReferenceForwardSpeed();
+        TestDefaultWheelSanityThresholdAllowsHighwaySpeed();
         TestNhcDoesNotDriveTiltInYawOnlyTiltHoldMode();
         TestGnssCourseYawOnlyUpdateDoesNotPullVelocity();
         std::cout << "ins_fusion_core_smoke_tests: all checks passed\n";

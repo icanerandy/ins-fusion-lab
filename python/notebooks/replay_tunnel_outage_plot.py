@@ -46,6 +46,20 @@ IMU_LOG = Path("/Users/icaner/Downloads/log/J2E_engineGyroAccelInfo.txt")
 GNSS_JSON_LOG = Path("/Users/icaner/Downloads/log/J2E_gnssInfoJson.txt")
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+    return raw_value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw_value = os.getenv(name)
+    if raw_value is None or not raw_value.strip():
+        return default
+    return float(raw_value)
+
+
 @dataclass
 class RawGnssFix:
     line_number: int
@@ -247,18 +261,58 @@ def build_replay_config():
 
     config = cpp.ReplayRunnerConfig()
     config.enable_progress_log = False
-    config.enable_nhc = False
+    config.enable_nhc = _env_flag("INS_FUSION_ENABLE_NHC", True)
 
-    # 当前这套配置是“新数据上最稳的已知工作点”。
-    # 这里先不启用 NHC，因为 NHC 还没有单独收敛完；
-    # 当前这张图的目的，是先看“长失锁段里 DR 预测到出口时离出口点大概多远”。
+    # 这张长失锁图应该尽量复用当前主链配置，
+    # 否则图里看到的只是“旧基线能力”，不能代表现阶段真实效果。
     config.filter.enable_full_3d_nominal_attitude = True
     config.filter.enable_xy_gyro_tilt_propagation = False
     config.filter.enable_tilt_leveling = False
     config.filter.enable_static_tilt_update = False
+    config.filter.enable_gnss_course_yaw_only_update = True
     config.filter.imu_to_vehicle_roll_rad = math.radians(179.87)
     config.filter.imu_to_vehicle_pitch_rad = math.radians(-24.82)
     config.filter.imu_to_vehicle_yaw_rad = math.radians(-179.97)
+    config.filter.enable_vehicle_reference_lever_arm_compensation = _env_flag(
+        "INS_FUSION_ENABLE_LEVER_ARM_COMPENSATION",
+        config.filter.enable_vehicle_reference_lever_arm_compensation,
+    )
+    config.filter.vehicle_ref_to_imu_x_m = _env_float(
+        "INS_FUSION_VEHICLE_REF_TO_IMU_X_M",
+        config.filter.vehicle_ref_to_imu_x_m,
+    )
+    config.filter.vehicle_ref_to_imu_y_m = _env_float(
+        "INS_FUSION_VEHICLE_REF_TO_IMU_Y_M",
+        config.filter.vehicle_ref_to_imu_y_m,
+    )
+    config.filter.vehicle_ref_to_imu_z_m = _env_float(
+        "INS_FUSION_VEHICLE_REF_TO_IMU_Z_M",
+        config.filter.vehicle_ref_to_imu_z_m,
+    )
+    config.filter.enable_nhc_outage_aware_gate = _env_flag(
+        "INS_FUSION_ENABLE_NHC_OUTAGE_AWARE",
+        config.filter.enable_nhc_outage_aware_gate,
+    )
+    config.filter.enable_nhc_relax_lateral_when_gnss_available = _env_flag(
+        "INS_FUSION_ENABLE_NHC_RELAX_LATERAL_WHEN_GNSS_AVAILABLE",
+        config.filter.enable_nhc_relax_lateral_when_gnss_available,
+    )
+    config.filter.nhc_lateral_noise_scale_when_gnss_available = _env_float(
+        "INS_FUSION_NHC_LATERAL_NOISE_SCALE_WHEN_GNSS_AVAILABLE",
+        config.filter.nhc_lateral_noise_scale_when_gnss_available,
+    )
+    config.filter.nhc_outage_initial_hold_s = _env_float(
+        "INS_FUSION_NHC_OUTAGE_INITIAL_HOLD_S",
+        config.filter.nhc_outage_initial_hold_s,
+    )
+    config.filter.nhc_outage_noise_ramp_s = _env_float(
+        "INS_FUSION_NHC_OUTAGE_NOISE_RAMP_S",
+        config.filter.nhc_outage_noise_ramp_s,
+    )
+    config.filter.nhc_outage_initial_noise_scale = _env_float(
+        "INS_FUSION_NHC_OUTAGE_INITIAL_NOISE_SCALE",
+        config.filter.nhc_outage_initial_noise_scale,
+    )
     return config
 
 
@@ -281,8 +335,10 @@ def generate_tunnel_plot() -> tuple[Path, Path]:
         flush=True,
     )
 
+    replay_config = build_replay_config()
+
     print("[2/4] 回放当前稳定配置...", flush=True)
-    history = run_log_files(WHEEL_SPEED_LOG, IMU_LOG, GNSS_JSON_LOG, build_replay_config())
+    history = run_log_files(WHEEL_SPEED_LOG, IMU_LOG, GNSS_JSON_LOG, replay_config)
     steps = history.steps
 
     print("[3/4] 提取失锁段预测轨迹...", flush=True)
@@ -576,6 +632,12 @@ def generate_tunnel_plot() -> tuple[Path, Path]:
 
     report_lines = [
         "=== 长 GNSS 失锁段 / 疑似隧道段摘要 ===",
+        f"- nhc_enabled: {replay_config.enable_nhc}",
+        f"- gnss_course_yaw_only_enabled: {replay_config.filter.enable_gnss_course_yaw_only_update}",
+        f"- nhc_outage_aware: {replay_config.filter.enable_nhc_outage_aware_gate}",
+        f"- nhc_relax_lateral_when_gnss_available: {replay_config.filter.enable_nhc_relax_lateral_when_gnss_available}",
+        f"- nhc_lateral_noise_scale_when_gnss_available: {replay_config.filter.nhc_lateral_noise_scale_when_gnss_available:.3f}",
+        f"- lever_arm_m: ({replay_config.filter.vehicle_ref_to_imu_x_m:.3f}, {replay_config.filter.vehicle_ref_to_imu_y_m:.3f}, {replay_config.filter.vehicle_ref_to_imu_z_m:.3f})",
         f"- entry_timestamp_ms: {segment.entry_fix.timestamp_ms}",
         f"- outage_start_timestamp_ms: {segment.outage_run.start_ts}",
         f"- outage_end_timestamp_ms: {segment.outage_run.end_ts}",
