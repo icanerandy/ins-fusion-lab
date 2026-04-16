@@ -270,6 +270,10 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("gnss_velocity_std_mps", &VehicleEskf3DConfig::gnss_velocity_std_mps)
         .def_readwrite("gnss_course_std_rad", &VehicleEskf3DConfig::gnss_course_std_rad)
         .def_readwrite(
+            "enable_gnss_odo_scale_protection",
+            &VehicleEskf3DConfig::enable_gnss_odo_scale_protection
+        )
+        .def_readwrite(
             "enable_gnss_course_yaw_only_update",
             &VehicleEskf3DConfig::enable_gnss_course_yaw_only_update
         )

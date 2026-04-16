@@ -249,6 +249,27 @@ struct VehicleEskf3DConfig {
     // 这里故意设得比高质量 heading 观测更松，强调“可用但不能无脑重信”。
     double gnss_course_std_rad{10.0 * 3.14159265358979323846 / 180.0};
 
+    // 是否在 GNSS 位置 / 速度更新时，保护 odo_scale 不被“协方差侧门”直接改写，默认 true。
+    //
+    // 这项保护是针对当前真实日志里一个非常具体的问题加的：
+    // 1. 原始 wheel speed 和高质量 GNSS speed 自己其实是高度一致的
+    // 2. 但滤波器里的 odo_scale 却会在 GNSS position / velocity 更新时被连续往下拉
+    // 3. 最后常常一路贴到 0.8 下限，等价于“滤波器内部把轮速当小了”
+    //
+    // 问题关键不在“GNSS 直接量到了 odo_scale”，而在：
+    // - wheel update 先在协方差里建立了 velocity / yaw / odo_scale 的耦合
+    // - GNSS 再顺着这些交叉协方差，把 odo_scale 从侧门一起改掉
+    //
+    // 大白话：
+    // - GNSS 位置和速度主要负责修位置 / 速度 / 航向相关状态
+    // - 不该因为一条 GNSS 速度量测进来，就把轮速比例因子猛地往下拽
+    //
+    // 因此默认策略改成：
+    // - GNSS position / velocity 仍然照常更新位置、速度和相关协方差
+    // - 但这次更新临时切断它与 ds_odo 的交叉耦合
+    // - ds_odo 主要继续通过 wheel 自己那条观测链慢慢收敛
+    bool enable_gnss_odo_scale_protection{true};
+
     // 是否把 GNSS course 更新限制成“只修 yaw”的工程模式，默认 true。
     // 这是针对当前真实日志里一个非常具体的问题：
     // 1. course over ground 的语义本质上是“运动方向”

@@ -422,6 +422,36 @@ bool RunKalmanUpdate(
     return true;
 }
 
+VehicleEskf3D::ErrorMatrix CovarianceWithProtectedOdoScaleForCurrentUpdate(
+    const VehicleEskf3D::ErrorMatrix& covariance
+) {
+    VehicleEskf3D::ErrorMatrix protected_covariance = covariance;
+
+    // 这里的思路和“course 只修 yaw”“NHC 不从侧门改 tilt”是同一类工程保护：
+    // 当前这次量测虽然不是直接量 odo_scale，
+    // 但如果协方差里已经存在 ds_odo 和其它状态的交叉项，
+    // Kalman 增益仍然会顺着这些交叉项，把 innovation 传到 ds_odo。
+    //
+    // 大白话：
+    // - 量测本来是来修位置 / 速度的
+    // - 但协方差会给它开一扇“侧门”
+    // - 结果它顺带把轮速比例因子也一起拉走了
+    //
+    // 对当前这套车载简化模型来说，
+    // odo_scale 更适合作为“主要由 wheel 观测链自己缓慢收敛”的状态，
+    // 而不是让 GNSS position / velocity 通过侧门大幅改写。
+    //
+    // 所以这里的保护方式是：
+    // 1. 只在“当前这次量测更新”里，临时切断 ds_odo 与其它状态的交叉协方差
+    // 2. 保留 ds_odo 自己当前的方差，不否认它仍然不确定
+    // 3. 更新结束后，如果这次量测被接受，就用这份“被保护过的协方差”继续往后走
+    protected_covariance.row(VehicleEskf3D::kOdoScale).setZero();
+    protected_covariance.col(VehicleEskf3D::kOdoScale).setZero();
+    protected_covariance(VehicleEskf3D::kOdoScale, VehicleEskf3D::kOdoScale) =
+        covariance(VehicleEskf3D::kOdoScale, VehicleEskf3D::kOdoScale);
+    return protected_covariance;
+}
+
 template <int MeasurementDim>
 bool RunKalmanUpdateWithSeparateGateNoise(
     const Eigen::Matrix<double, MeasurementDim, 1>& innovation,
@@ -1513,6 +1543,12 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
     const Eigen::Matrix<double, 3, 3> R_pos_update =
         Matrix3d::Identity() * position_std_m * position_std_m;
 
+    ErrorMatrix covariance_for_position_update = covariance_;
+    if (config_.enable_gnss_odo_scale_protection) {
+        covariance_for_position_update =
+            CovarianceWithProtectedOdoScaleForCurrentUpdate(covariance_);
+    }
+
     ErrorVector dx = ErrorVector::Zero();
     double nis_pos = 0.0;
     const bool position_accepted = RunKalmanUpdateWithSeparateGateNoise<3>(
@@ -1521,7 +1557,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         R_pos_gate,
         R_pos_update,
         config_.gnss_position_nis_gate,
-        &covariance_,
+        &covariance_for_position_update,
         &dx,
         &nis_pos
     );
@@ -1591,6 +1627,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         return result;
     }
 
+    covariance_ = covariance_for_position_update;
     ApplyErrorCorrection(dx);
     result.flags.gnss_position_applied = true;
     result.debug.gnss_position.accepted = true;
@@ -1652,6 +1689,12 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             Eigen::Matrix<double, 3, 3> R_vel =
                 Matrix3d::Identity() * velocity_std_mps * velocity_std_mps;
 
+            ErrorMatrix covariance_for_velocity_update = covariance_;
+            if (config_.enable_gnss_odo_scale_protection) {
+                covariance_for_velocity_update =
+                    CovarianceWithProtectedOdoScaleForCurrentUpdate(covariance_);
+            }
+
             ErrorVector dx_vel = ErrorVector::Zero();
             double nis_vel = 0.0;
             const bool velocity_accepted = RunKalmanUpdate<3>(
@@ -1659,12 +1702,13 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
                 H_vel,
                 R_vel,
                 config_.gnss_velocity_nis_gate,
-                &covariance_,
+                &covariance_for_velocity_update,
                 &dx_vel,
                 &nis_vel
             );
 
             if (velocity_accepted) {
+                covariance_ = covariance_for_velocity_update;
                 ApplyErrorCorrection(dx_vel);
                 result.flags.gnss_velocity_applied = true;
                 result.debug.gnss_velocity.accepted = true;

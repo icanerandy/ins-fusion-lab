@@ -955,6 +955,125 @@ void TestGnssCourseYawOnlyUpdateDoesNotPullVelocity() {
     );
 }
 
+void TestGnssPositionAndVelocityUpdatesDoNotDriveOdoScaleWhenProtected() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    const auto make_config = [](bool enable_protection) {
+        VehicleEskf3DConfig config{};
+        config.enable_full_3d_nominal_attitude = false;
+        config.enable_tilt_leveling = false;
+        config.enable_static_tilt_update = false;
+        config.enable_gnss_recovery_warmup = false;
+        config.enable_gnss_reacquisition = false;
+        config.enable_gnss_odo_scale_protection = enable_protection;
+        config.gnss_course_update_speed_mps = 100.0;
+        return config;
+    };
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{5.0, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.odo_scale = 1.0;
+
+    {
+        VehicleEskf3D protected_filter{make_config(true)};
+        VehicleEskf3D unprotected_filter{make_config(false)};
+        protected_filter.Initialize(state);
+        unprotected_filter.Initialize(state);
+
+        VehicleEskf3D::ErrorMatrix covariance =
+            VehicleEskf3D::ErrorMatrix::Identity() * 1e-6;
+        covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kPosN) = 100.0;
+        covariance(VehicleEskf3D::kOdoScale, VehicleEskf3D::kOdoScale) = 0.04;
+        covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kOdoScale) = 1.5;
+        covariance(VehicleEskf3D::kOdoScale, VehicleEskf3D::kPosN) = 1.5;
+        protected_filter.SetCovariance(covariance);
+        unprotected_filter.SetCovariance(covariance);
+
+        LocalGnssMeasurement gnss{};
+        gnss.timestamp_ms = 1000;
+        gnss.useful = true;
+        gnss.has_position = true;
+        gnss.has_velocity = false;
+        gnss.position_ned_m = Vector3{10.0, 0.0, 0.0};
+        gnss.hdop = 1.0;
+        gnss.satellites_used = 10;
+
+        const auto protected_result = protected_filter.UpdateGnssPosition(gnss);
+        const auto unprotected_result = unprotected_filter.UpdateGnssPosition(gnss);
+
+        Require(
+            protected_result.debug.gnss_position.accepted,
+            "protected GNSS position update should be accepted"
+        );
+        Require(
+            unprotected_result.debug.gnss_position.accepted,
+            "unprotected GNSS position update should be accepted"
+        );
+        Require(
+            std::abs(protected_result.state.odo_scale - 1.0) < 1e-9,
+            "protected GNSS position update should not change odo_scale"
+        );
+        Require(
+            std::abs(unprotected_result.state.odo_scale - 1.0) > 1e-3,
+            "unprotected GNSS position update should change odo_scale through cross covariance"
+        );
+    }
+
+    {
+        VehicleEskf3D protected_filter{make_config(true)};
+        VehicleEskf3D unprotected_filter{make_config(false)};
+        protected_filter.Initialize(state);
+        unprotected_filter.Initialize(state);
+
+        VehicleEskf3D::ErrorMatrix covariance =
+            VehicleEskf3D::ErrorMatrix::Identity() * 1e-6;
+        covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kVelN) = 25.0;
+        covariance(VehicleEskf3D::kOdoScale, VehicleEskf3D::kOdoScale) = 0.04;
+        covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kOdoScale) = -0.8;
+        covariance(VehicleEskf3D::kOdoScale, VehicleEskf3D::kVelN) = -0.8;
+        protected_filter.SetCovariance(covariance);
+        unprotected_filter.SetCovariance(covariance);
+
+        LocalGnssMeasurement gnss{};
+        gnss.timestamp_ms = 1000;
+        gnss.useful = true;
+        gnss.has_position = true;
+        gnss.has_velocity = true;
+        gnss.position_ned_m = Vector3{0.0, 0.0, 0.0};
+        gnss.velocity_ned_mps = Vector3{8.0, 0.0, 0.0};
+        gnss.hdop = 1.0;
+        gnss.satellites_used = 10;
+
+        const auto protected_result = protected_filter.UpdateGnssPosition(gnss);
+        const auto unprotected_result = unprotected_filter.UpdateGnssPosition(gnss);
+
+        Require(
+            protected_result.debug.gnss_velocity.accepted,
+            "protected GNSS velocity update should be accepted"
+        );
+        Require(
+            unprotected_result.debug.gnss_velocity.accepted,
+            "unprotected GNSS velocity update should be accepted"
+        );
+        Require(
+            std::abs(protected_result.state.odo_scale - 1.0) < 1e-9,
+            "protected GNSS velocity update should not change odo_scale"
+        );
+        Require(
+            unprotected_result.state.odo_scale < 0.999,
+            "unprotected GNSS velocity update should pull odo_scale down through cross covariance"
+        );
+    }
+}
+
 void TestShortOutageReferenceAverageBackProjectsFutureGnss() {
     using ins_fusion::app::EvaluateShortOutages;
     using ins_fusion::app::ReplayRunnerConfig;
@@ -1049,6 +1168,7 @@ int main() {
         TestDefaultWheelSanityThresholdAllowsHighwaySpeed();
         TestNhcDoesNotDriveTiltInYawOnlyTiltHoldMode();
         TestGnssCourseYawOnlyUpdateDoesNotPullVelocity();
+        TestGnssPositionAndVelocityUpdatesDoNotDriveOdoScaleWhenProtected();
         TestShortOutageReferenceAverageBackProjectsFutureGnss();
         std::cout << "ins_fusion_core_smoke_tests: all checks passed\n";
         return 0;
