@@ -36,6 +36,10 @@ from ins_fusion.analysis import (
     _prepare_matplotlib_cache_dir,
     run_log_files,
 )
+from ins_fusion.stable_replay_config import (
+    build_stable_replay_config,
+    describe_replay_config,
+)
 
 
 WHEEL_SPEED_LOG = Path("/Users/icaner/Downloads/log/J2E_carspeed.txt")
@@ -60,20 +64,6 @@ REFERENCE_MIN_SPEED_MPS = 5.0
 REFERENCE_MAX_DELAY_S = 1.5
 
 
-def _env_flag(name: str, default: bool) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _env_float(name: str, default: float) -> float:
-    value = os.getenv(name)
-    if value is None or not value.strip():
-        return default
-    return float(value)
-
-
 @dataclass(frozen=True)
 class EventRef:
     timestamp_ms: int
@@ -92,59 +82,20 @@ class CandidateWindow:
 
 
 def build_replay_config(enable_nhc: bool | None = None) -> cpp.ReplayRunnerConfig:
-    config = cpp.ReplayRunnerConfig()
-    config.enable_progress_log = False
-    config.enable_nhc = _env_flag("INS_FUSION_ENABLE_NHC", False) if enable_nhc is None else enable_nhc
-
-    # 当前这套配置是最近几轮调试后较稳的工作点。
-    config.filter.enable_full_3d_nominal_attitude = True
-    config.filter.enable_xy_gyro_tilt_propagation = False
-    config.filter.enable_tilt_leveling = False
-    config.filter.enable_static_tilt_update = False
-    config.filter.enable_gnss_course_yaw_only_update = True
-    config.filter.imu_to_vehicle_roll_rad = math.radians(179.87)
-    config.filter.imu_to_vehicle_pitch_rad = math.radians(-24.82)
-    config.filter.imu_to_vehicle_yaw_rad = math.radians(-179.97)
-    config.filter.enable_vehicle_reference_lever_arm_compensation = _env_flag(
-        "INS_FUSION_ENABLE_LEVER_ARM_COMPENSATION",
-        config.filter.enable_vehicle_reference_lever_arm_compensation,
-    )
-    config.filter.vehicle_ref_to_imu_x_m = _env_float(
-        "INS_FUSION_VEHICLE_REF_TO_IMU_X_M",
-        config.filter.vehicle_ref_to_imu_x_m,
-    )
-    config.filter.vehicle_ref_to_imu_y_m = _env_float(
-        "INS_FUSION_VEHICLE_REF_TO_IMU_Y_M",
-        config.filter.vehicle_ref_to_imu_y_m,
-    )
-    config.filter.vehicle_ref_to_imu_z_m = _env_float(
-        "INS_FUSION_VEHICLE_REF_TO_IMU_Z_M",
-        config.filter.vehicle_ref_to_imu_z_m,
-    )
-    config.filter.enable_nhc_outage_aware_gate = _env_flag(
-        "INS_FUSION_ENABLE_NHC_OUTAGE_AWARE",
-        config.filter.enable_nhc_outage_aware_gate,
-    )
-    config.filter.enable_nhc_relax_lateral_when_gnss_available = _env_flag(
-        "INS_FUSION_ENABLE_NHC_RELAX_LATERAL_WHEN_GNSS_AVAILABLE",
-        config.filter.enable_nhc_relax_lateral_when_gnss_available,
-    )
-    config.filter.nhc_lateral_noise_scale_when_gnss_available = _env_float(
-        "INS_FUSION_NHC_LATERAL_NOISE_SCALE_WHEN_GNSS_AVAILABLE",
-        config.filter.nhc_lateral_noise_scale_when_gnss_available,
-    )
-    config.filter.nhc_outage_initial_hold_s = _env_float(
-        "INS_FUSION_NHC_OUTAGE_INITIAL_HOLD_S",
-        config.filter.nhc_outage_initial_hold_s,
-    )
-    config.filter.nhc_outage_noise_ramp_s = _env_float(
-        "INS_FUSION_NHC_OUTAGE_NOISE_RAMP_S",
-        config.filter.nhc_outage_noise_ramp_s,
-    )
-    config.filter.nhc_outage_initial_noise_scale = _env_float(
-        "INS_FUSION_NHC_OUTAGE_INITIAL_NOISE_SCALE",
-        config.filter.nhc_outage_initial_noise_scale,
-    )
+    # 短时失锁统计应该和“当前主线稳定回放”共用同一套默认配置，
+    # 否则很容易出现一种误导：
+    # 1. 平时我们看的是 stable_replay_config 那条主链
+    # 2. 但 5/10/20/30 s 统计脚本却悄悄用了另一套默认参数
+    # 3. 最后图和数值都是真的，却不是同一个系统的结果
+    #
+    # 这里直接复用 stable_replay_config，保证：
+    # - 全程轨迹图
+    # - 长隧道图
+    # - 短时失锁统计
+    # 默认都在同一口径上。
+    config = build_stable_replay_config(enable_progress_log=False)
+    if enable_nhc is not None:
+        config.enable_nhc = enable_nhc
     return config
 
 
@@ -546,6 +497,7 @@ def evaluate_short_outages() -> tuple[pd.DataFrame, str]:
     candidate_window_count = dataframe["start_timestamp_ms"].nunique()
     summary_lines = [
         "=== 短时 GNSS 中断漂移评估摘要 ===",
+        f"- config: {describe_replay_config(config)}",
         f"- nhc_enabled: {config.enable_nhc}",
         "- lever_arm_m: "
         f"({config.filter.vehicle_ref_to_imu_x_m:.2f}, "
