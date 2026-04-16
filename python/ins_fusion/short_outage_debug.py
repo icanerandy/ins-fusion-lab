@@ -283,6 +283,110 @@ def gnss_course_from_velocity(velocity_ned_mps: cpp.Vector3) -> float:
     return math.atan2(velocity_ned_mps.y, velocity_ned_mps.x)
 
 
+def _back_project_reference_position(
+    measurement: cpp.LocalGnssMeasurement,
+    reference_timestamp_ms: int,
+) -> tuple[float, float]:
+    dt_s = (measurement.timestamp_ms - reference_timestamp_ms) * 1e-3
+    return (
+        measurement.position_ned_m.x - measurement.velocity_ned_mps.x * dt_s,
+        measurement.position_ned_m.y - measurement.velocity_ned_mps.y * dt_s,
+    )
+
+
+def aggregate_reference_measurement(
+    dataset: cpp.ReplayDataset,
+    *,
+    first_reference_gnss_index: int,
+    reference_max_hdop: float,
+    reference_min_satellites: int,
+    reference_min_speed_mps: float,
+    reference_average_window_s: float,
+    reference_average_max_fix_count: int,
+) -> dict[str, float | int]:
+    """把参考终点附近多帧高质量 GNSS 回推到同一时刻后再平均。
+
+    大白话：
+    1. 参考终点还是从“第一帧满足门限的 future GNSS”开始
+    2. 但不直接信这一帧的单点位置
+    3. 而是把后续几帧 GNSS 也拿来
+    4. 先用各自 GNSS 速度回推到第一帧参考 GNSS 的时刻
+    5. 再做平均
+
+    这样能尽量压掉 GNSS 单点抖动，
+    同时避免车辆在前进时直接平均原始位置造成的时序偏移。
+    """
+
+    measurements = dataset.local_gnss_measurements
+    first_measurement = measurements[first_reference_gnss_index]
+    reference_timestamp_ms = first_measurement.timestamp_ms
+    window_end_timestamp_ms = reference_timestamp_ms + int(round(reference_average_window_s * 1000.0))
+    max_fix_count = max(1, reference_average_max_fix_count)
+
+    sum_n = 0.0
+    sum_e = 0.0
+    sum_v_n = 0.0
+    sum_v_e = 0.0
+    hdop_sum = 0.0
+    satellites_min = first_measurement.satellites_used
+    last_timestamp_ms = reference_timestamp_ms
+    fix_count = 0
+
+    for gnss_index in range(first_reference_gnss_index, len(measurements)):
+        measurement = measurements[gnss_index]
+        if measurement.timestamp_ms > window_end_timestamp_ms:
+            break
+        if not is_good_reference_fix(
+            measurement,
+            reference_max_hdop=reference_max_hdop,
+            reference_min_satellites=reference_min_satellites,
+            reference_min_speed_mps=reference_min_speed_mps,
+        ):
+            continue
+
+        back_projected_n, back_projected_e = _back_project_reference_position(
+            measurement,
+            reference_timestamp_ms,
+        )
+        sum_n += back_projected_n
+        sum_e += back_projected_e
+        sum_v_n += measurement.velocity_ned_mps.x
+        sum_v_e += measurement.velocity_ned_mps.y
+        hdop_sum += measurement.hdop
+        satellites_min = min(satellites_min, measurement.satellites_used)
+        last_timestamp_ms = measurement.timestamp_ms
+        fix_count += 1
+
+        if fix_count >= max_fix_count:
+            break
+
+    if fix_count <= 0:
+        return {
+            "reference_timestamp_ms": reference_timestamp_ms,
+            "reference_window_end_timestamp_ms": reference_timestamp_ms,
+            "reference_fix_count": 1,
+            "ref_n_m": first_measurement.position_ned_m.x,
+            "ref_e_m": first_measurement.position_ned_m.y,
+            "ref_v_n_mps": first_measurement.velocity_ned_mps.x,
+            "ref_v_e_mps": first_measurement.velocity_ned_mps.y,
+            "ref_hdop": first_measurement.hdop,
+            "ref_satellites": first_measurement.satellites_used,
+        }
+
+    inv_fix_count = 1.0 / fix_count
+    return {
+        "reference_timestamp_ms": reference_timestamp_ms,
+        "reference_window_end_timestamp_ms": last_timestamp_ms,
+        "reference_fix_count": fix_count,
+        "ref_n_m": sum_n * inv_fix_count,
+        "ref_e_m": sum_e * inv_fix_count,
+        "ref_v_n_mps": sum_v_n * inv_fix_count,
+        "ref_v_e_mps": sum_v_e * inv_fix_count,
+        "ref_hdop": hdop_sum * inv_fix_count,
+        "ref_satellites": satellites_min,
+    }
+
+
 def simulate_outage_branch(
     snapshot: dict[str, Any],
     candidate: CandidateWindow,
@@ -292,7 +396,12 @@ def simulate_outage_branch(
     events: list[EventRef],
     config: cpp.ReplayRunnerConfig,
     history_base_timestamp_ms: int,
-) -> tuple[list[dict[str, float | int | bool | str]], cpp.LocalGnssMeasurement]:
+    reference_max_hdop: float,
+    reference_min_satellites: int,
+    reference_min_speed_mps: float,
+    reference_average_window_s: float,
+    reference_average_max_fix_count: int,
+) -> tuple[list[dict[str, float | int | bool | str]], dict[str, float | int]]:
     """在给定快照上分叉一条“人工屏蔽 GNSS”的短时预测轨迹。"""
 
     if horizon_s not in candidate.ref_event_pos_by_horizon:
@@ -304,9 +413,15 @@ def simulate_outage_branch(
     latest_wheel_sample = snapshot["latest_wheel_sample"]
 
     ref_event_pos = candidate.ref_event_pos_by_horizon[horizon_s]
-    reference_measurement = dataset.local_gnss_measurements[
-        candidate.ref_gnss_index_by_horizon[horizon_s]
-    ]
+    reference_measurement = aggregate_reference_measurement(
+        dataset,
+        first_reference_gnss_index=candidate.ref_gnss_index_by_horizon[horizon_s],
+        reference_max_hdop=reference_max_hdop,
+        reference_min_satellites=reference_min_satellites,
+        reference_min_speed_mps=reference_min_speed_mps,
+        reference_average_window_s=reference_average_window_s,
+        reference_average_max_fix_count=reference_average_max_fix_count,
+    )
     start_timestamp_ms = candidate.start_timestamp_ms
 
     rows: list[dict[str, float | int | bool | str]] = [
@@ -358,8 +473,22 @@ def simulate_outage_branch(
                     "gnss_useful": measurement.useful,
                     "gnss_hdop": measurement.hdop,
                     "gnss_satellites": measurement.satellites_used,
-                    "gnss_n": measurement.position_ned_m.x,
-                    "gnss_e": measurement.position_ned_m.y,
+                    "gnss_n": (
+                        reference_measurement["ref_n_m"]
+                        if event_pos == ref_event_pos else measurement.position_ned_m.x
+                    ),
+                    "gnss_e": (
+                        reference_measurement["ref_e_m"]
+                        if event_pos == ref_event_pos else measurement.position_ned_m.y
+                    ),
+                    "reference_fix_count": (
+                        reference_measurement["reference_fix_count"]
+                        if event_pos == ref_event_pos else 0
+                    ),
+                    "reference_window_end_timestamp_ms": (
+                        reference_measurement["reference_window_end_timestamp_ms"]
+                        if event_pos == ref_event_pos else 0
+                    ),
                 }
             )
             continue

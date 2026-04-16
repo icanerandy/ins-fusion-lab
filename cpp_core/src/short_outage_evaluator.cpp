@@ -35,6 +35,16 @@ struct FilterSnapshot {
     bool has_latest_wheel_sample{false};
 };
 
+struct AggregatedReferenceMeasurement {
+    std::int64_t reference_timestamp_ms{0};
+    std::int64_t window_end_timestamp_ms{0};
+    core::Vector3 position_ned_m{};
+    core::Vector3 velocity_ned_mps{};
+    double hdop{0.0};
+    int satellites_used{0};
+    int fix_count{0};
+};
+
 int EventPriority(core::ReplayEventKind kind) {
     switch (kind) {
     case core::ReplayEventKind::kImu:
@@ -78,6 +88,19 @@ double PositionDistanceM(const core::Vector3& lhs, const core::Vector3& rhs) {
     return std::sqrt(dn * dn + de * de + dd * dd);
 }
 
+core::Vector3 BackProjectPositionToTimestamp(
+    const core::LocalGnssMeasurement& measurement,
+    std::int64_t reference_timestamp_ms
+) {
+    const double dt_s =
+        static_cast<double>(measurement.timestamp_ms - reference_timestamp_ms) * 1e-3;
+    return core::Vector3{
+        measurement.position_ned_m.x - measurement.velocity_ned_mps.x * dt_s,
+        measurement.position_ned_m.y - measurement.velocity_ned_mps.y * dt_s,
+        measurement.position_ned_m.z - measurement.velocity_ned_mps.z * dt_s,
+    };
+}
+
 bool IsGoodReferenceFix(
     const core::LocalGnssMeasurement& measurement,
     const ShortOutageEvaluatorConfig& config
@@ -95,6 +118,92 @@ bool IsGoodReferenceFix(
         return false;
     }
     return true;
+}
+
+AggregatedReferenceMeasurement AggregateReferenceMeasurement(
+    const core::ReplayDataset& dataset,
+    int first_reference_gnss_index,
+    const ShortOutageEvaluatorConfig& config
+) {
+    const auto& gnss_measurements = dataset.local_gnss_measurements;
+    const auto& first_measurement =
+        gnss_measurements[static_cast<std::size_t>(first_reference_gnss_index)];
+
+    const std::int64_t reference_timestamp_ms = first_measurement.timestamp_ms;
+    const std::int64_t average_window_end_timestamp_ms =
+        reference_timestamp_ms +
+        static_cast<std::int64_t>(std::llround(config.reference_average_window_s * 1000.0));
+    const int max_fix_count = std::max(1, config.reference_average_max_fix_count);
+
+    core::Vector3 position_sum{};
+    core::Vector3 velocity_sum{};
+    double hdop_sum = 0.0;
+    int satellites_min = first_measurement.satellites_used;
+    int fix_count = 0;
+    std::int64_t last_timestamp_ms = reference_timestamp_ms;
+
+    for (int gnss_index = first_reference_gnss_index;
+         gnss_index < static_cast<int>(gnss_measurements.size());
+         ++gnss_index) {
+        const auto& measurement = gnss_measurements[static_cast<std::size_t>(gnss_index)];
+
+        if (measurement.timestamp_ms > average_window_end_timestamp_ms) {
+            break;
+        }
+        if (!IsGoodReferenceFix(measurement, config)) {
+            continue;
+        }
+
+        const core::Vector3 back_projected_position =
+            BackProjectPositionToTimestamp(measurement, reference_timestamp_ms);
+        position_sum.x += back_projected_position.x;
+        position_sum.y += back_projected_position.y;
+        position_sum.z += back_projected_position.z;
+        velocity_sum.x += measurement.velocity_ned_mps.x;
+        velocity_sum.y += measurement.velocity_ned_mps.y;
+        velocity_sum.z += measurement.velocity_ned_mps.z;
+        hdop_sum += measurement.hdop;
+        satellites_min = std::min(satellites_min, measurement.satellites_used);
+        last_timestamp_ms = measurement.timestamp_ms;
+        ++fix_count;
+
+        if (fix_count >= max_fix_count) {
+            break;
+        }
+    }
+
+    if (fix_count <= 0) {
+        const core::Vector3 back_projected_position =
+            BackProjectPositionToTimestamp(first_measurement, reference_timestamp_ms);
+        return AggregatedReferenceMeasurement{
+            reference_timestamp_ms,
+            reference_timestamp_ms,
+            back_projected_position,
+            first_measurement.velocity_ned_mps,
+            first_measurement.hdop,
+            first_measurement.satellites_used,
+            1,
+        };
+    }
+
+    const double inv_fix_count = 1.0 / static_cast<double>(fix_count);
+    return AggregatedReferenceMeasurement{
+        reference_timestamp_ms,
+        last_timestamp_ms,
+        core::Vector3{
+            position_sum.x * inv_fix_count,
+            position_sum.y * inv_fix_count,
+            position_sum.z * inv_fix_count,
+        },
+        core::Vector3{
+            velocity_sum.x * inv_fix_count,
+            velocity_sum.y * inv_fix_count,
+            velocity_sum.z * inv_fix_count,
+        },
+        hdop_sum * inv_fix_count,
+        satellites_min,
+        fix_count,
+    };
 }
 
 std::vector<EventRef> BuildEventRefs(const core::ReplayDataset& dataset) {
@@ -376,8 +485,12 @@ std::vector<ShortOutageWindowResult> SimulateSnapshots(
             if (event.kind == core::ReplayEventKind::kGnssPosition) {
                 const auto horizon_it = horizon_indices_by_ref_event_pos.find(event_pos);
                 if (horizon_it != horizon_indices_by_ref_event_pos.end()) {
-                    const auto& reference_measurement =
-                        dataset.local_gnss_measurements[static_cast<std::size_t>(event.source_index)];
+                    const AggregatedReferenceMeasurement reference_measurement =
+                        AggregateReferenceMeasurement(
+                            dataset,
+                            event.source_index,
+                            evaluator_config
+                        );
                     const auto& predicted_state = filter.state();
                     const double predicted_yaw_rad = YawFromQuaternion(predicted_state.q_nb);
                     const double reference_course_rad =
@@ -393,7 +506,8 @@ std::vector<ShortOutageWindowResult> SimulateSnapshots(
                             snapshot.candidate.start_gnss_index,
                             snapshot.candidate.start_timestamp_ms,
                             horizon_s,
-                            reference_measurement.timestamp_ms,
+                            reference_measurement.reference_timestamp_ms,
+                            reference_measurement.window_end_timestamp_ms,
                             snapshot.state.position_ned_m.x,
                             snapshot.state.position_ned_m.y,
                             predicted_state.position_ned_m.x,
@@ -408,6 +522,7 @@ std::vector<ShortOutageWindowResult> SimulateSnapshots(
                             Norm2D(reference_measurement.velocity_ned_mps),
                             reference_measurement.hdop,
                             reference_measurement.satellites_used,
+                            reference_measurement.fix_count,
                             course_error_deg,
                         });
                     }

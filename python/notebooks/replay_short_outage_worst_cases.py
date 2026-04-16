@@ -53,6 +53,8 @@ REFERENCE_MAX_HDOP = 2.0
 REFERENCE_MIN_SATELLITES = 8
 REFERENCE_MIN_SPEED_MPS = 5.0
 REFERENCE_MAX_DELAY_S = 1.5
+REFERENCE_AVERAGE_WINDOW_S = 1.0
+REFERENCE_AVERAGE_MAX_FIX_COUNT = 3
 
 FOCUS_HORIZONS_S = [5.0, 10.0]
 TOP_K_PER_HORIZON = 2
@@ -68,6 +70,8 @@ def _evaluate_short_outages(config: cpp.ReplayRunnerConfig) -> pd.DataFrame:
     evaluator_config.reference_min_satellites = REFERENCE_MIN_SATELLITES
     evaluator_config.reference_min_speed_mps = REFERENCE_MIN_SPEED_MPS
     evaluator_config.reference_max_delay_s = REFERENCE_MAX_DELAY_S
+    evaluator_config.reference_average_window_s = REFERENCE_AVERAGE_WINDOW_S
+    evaluator_config.reference_average_max_fix_count = REFERENCE_AVERAGE_MAX_FIX_COUNT
 
     results = cpp.evaluate_short_outages_from_logs(
         str(WHEEL_SPEED_LOG),
@@ -85,6 +89,7 @@ def _evaluate_short_outages(config: cpp.ReplayRunnerConfig) -> pd.DataFrame:
                 "start_gnss_index": item.start_gnss_index,
                 "horizon_s": item.horizon_s,
                 "reference_timestamp_ms": item.reference_timestamp_ms,
+                "reference_window_end_timestamp_ms": item.reference_window_end_timestamp_ms,
                 "start_n_m": item.start_n_m,
                 "start_e_m": item.start_e_m,
                 "pred_n_m": item.pred_n_m,
@@ -96,6 +101,7 @@ def _evaluate_short_outages(config: cpp.ReplayRunnerConfig) -> pd.DataFrame:
                 "ref_speed_mps": item.ref_speed_mps,
                 "ref_hdop": item.ref_hdop,
                 "ref_satellites": item.ref_satellites,
+                "reference_fix_count": item.reference_fix_count,
                 "course_error_deg": item.course_error_deg,
             }
             for item in results
@@ -295,12 +301,14 @@ def _format_case_summary(
         f"- rank: {int(case['rank'])}",
         f"- start_timestamp_ms: {int(case['start_timestamp_ms'])}",
         f"- reference_timestamp_ms: {int(case['reference_timestamp_ms'])}",
+        f"- reference_window_end_timestamp_ms: {int(case['reference_window_end_timestamp_ms'])}",
         f"- drift_m: {float(case['drift_m']):.3f}",
         f"- course_error_deg: {float(case['course_error_deg']):.3f}",
         f"- start_hdop: {start_fix.hdop:.3f}",
         f"- start_satellites: {start_fix.satellites_used}",
         f"- ref_hdop: {float(case['ref_hdop']):.3f}",
         f"- ref_satellites: {int(case['ref_satellites'])}",
+        f"- reference_fix_count: {int(case['reference_fix_count'])}",
         f"- window_time_range_s: [{window_start_s:.3f}, {window_end_s:.3f}]",
         f"- outage_window_rows: {len(outage_window_df)}",
         f"- gnss_pos_attempted_in_window: {int(outage_window_df['gnss_pos_attempted'].sum())}",
@@ -399,13 +407,21 @@ def main() -> None:
             events=events,
             config=config,
             history_base_timestamp_ms=history_base_timestamp_ms,
+            reference_max_hdop=REFERENCE_MAX_HDOP,
+            reference_min_satellites=REFERENCE_MIN_SATELLITES,
+            reference_min_speed_mps=REFERENCE_MIN_SPEED_MPS,
+            reference_average_window_s=REFERENCE_AVERAGE_WINDOW_S,
+            reference_average_max_fix_count=REFERENCE_AVERAGE_MAX_FIX_COUNT,
         )
         branch_df = pd.DataFrame(branch_rows)
 
         start_time_s = (start_timestamp_ms - history_base_timestamp_ms) * 1e-3
         reference_time_s = (int(case["reference_timestamp_ms"]) - history_base_timestamp_ms) * 1e-3
+        reference_window_end_time_s = (
+            int(case["reference_window_end_timestamp_ms"]) - history_base_timestamp_ms
+        ) * 1e-3
         window_start_s = max(0.0, start_time_s - WINDOW_PRE_S)
-        window_end_s = reference_time_s + WINDOW_POST_S
+        window_end_s = reference_window_end_time_s + WINDOW_POST_S
 
         window_df = history_to_dataframe(
             history,
@@ -479,6 +495,8 @@ def main() -> None:
                 "rank": rank,
                 "start_timestamp_ms": start_timestamp_ms,
                 "reference_timestamp_ms": int(case["reference_timestamp_ms"]),
+                "reference_window_end_timestamp_ms": int(case["reference_window_end_timestamp_ms"]),
+                "reference_fix_count": int(case["reference_fix_count"]),
                 "drift_m": float(case["drift_m"]),
                 "course_error_deg": float(case["course_error_deg"]),
                 "summary_path": str(summary_path),
@@ -500,6 +518,8 @@ def main() -> None:
     summary_lines = [
         "=== 最差 5s / 10s 短时中断窗口清单 ===",
         f"- config: {describe_replay_config(config)}",
+        f"- reference_average_window_s: {REFERENCE_AVERAGE_WINDOW_S:.1f}",
+        f"- reference_average_max_fix_count: {REFERENCE_AVERAGE_MAX_FIX_COUNT}",
         f"- case_count: {len(manifest_df)}",
         f"- manifest_path: {manifest_path}",
     ]
@@ -508,6 +528,7 @@ def main() -> None:
             "- "
             f"{row['case_prefix']}: drift_m={row['drift_m']:.3f}, "
             f"course_error_deg={row['course_error_deg']:.3f}, "
+            f"reference_fix_count={row['reference_fix_count']}, "
             f"window_plot={Path(str(row['window_plot_path'])).name}"
         )
     summary_lines.append(f"- total_elapsed_s: {time.perf_counter() - total_start:.1f}")

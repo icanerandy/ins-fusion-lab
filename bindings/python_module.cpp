@@ -500,7 +500,15 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             &ShortOutageEvaluatorConfig::reference_min_satellites
         )
         .def_readwrite("reference_min_speed_mps", &ShortOutageEvaluatorConfig::reference_min_speed_mps)
-        .def_readwrite("reference_max_delay_s", &ShortOutageEvaluatorConfig::reference_max_delay_s);
+        .def_readwrite("reference_max_delay_s", &ShortOutageEvaluatorConfig::reference_max_delay_s)
+        .def_readwrite(
+            "reference_average_window_s",
+            &ShortOutageEvaluatorConfig::reference_average_window_s
+        )
+        .def_readwrite(
+            "reference_average_max_fix_count",
+            &ShortOutageEvaluatorConfig::reference_average_max_fix_count
+        );
 
     py::class_<ShortOutageWindowResult>(module, "ShortOutageWindowResult")
         .def(py::init<>())
@@ -508,6 +516,10 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("start_timestamp_ms", &ShortOutageWindowResult::start_timestamp_ms)
         .def_readwrite("horizon_s", &ShortOutageWindowResult::horizon_s)
         .def_readwrite("reference_timestamp_ms", &ShortOutageWindowResult::reference_timestamp_ms)
+        .def_readwrite(
+            "reference_window_end_timestamp_ms",
+            &ShortOutageWindowResult::reference_window_end_timestamp_ms
+        )
         .def_readwrite("start_n_m", &ShortOutageWindowResult::start_n_m)
         .def_readwrite("start_e_m", &ShortOutageWindowResult::start_e_m)
         .def_readwrite("pred_n_m", &ShortOutageWindowResult::pred_n_m)
@@ -519,6 +531,7 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("ref_speed_mps", &ShortOutageWindowResult::ref_speed_mps)
         .def_readwrite("ref_hdop", &ShortOutageWindowResult::ref_hdop)
         .def_readwrite("ref_satellites", &ShortOutageWindowResult::ref_satellites)
+        .def_readwrite("reference_fix_count", &ShortOutageWindowResult::reference_fix_count)
         .def_readwrite("course_error_deg", &ShortOutageWindowResult::course_error_deg);
 
     py::class_<ReplayRunner>(module, "ReplayRunner")

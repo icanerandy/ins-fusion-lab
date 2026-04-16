@@ -1,4 +1,5 @@
 #include "ins_fusion/nav/vehicle_eskf_3d.h"
+#include "ins_fusion/app/short_outage_evaluator.h"
 
 #include <cmath>
 #include <iostream>
@@ -954,6 +955,83 @@ void TestGnssCourseYawOnlyUpdateDoesNotPullVelocity() {
     );
 }
 
+void TestShortOutageReferenceAverageBackProjectsFutureGnss() {
+    using ins_fusion::app::EvaluateShortOutages;
+    using ins_fusion::app::ReplayRunnerConfig;
+    using ins_fusion::app::ShortOutageEvaluatorConfig;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::ReplayDataset;
+    using ins_fusion::core::Vector3;
+
+    auto make_good_fix = [](std::int64_t timestamp_ms, double north_m, double speed_mps) {
+        LocalGnssMeasurement measurement{};
+        measurement.timestamp_ms = timestamp_ms;
+        measurement.position_ned_m = Vector3{north_m, 0.0, 0.0};
+        measurement.velocity_ned_mps = Vector3{speed_mps, 0.0, 0.0};
+        measurement.has_position = true;
+        measurement.has_velocity = true;
+        measurement.useful = true;
+        measurement.hdop = 1.0;
+        measurement.satellites_used = 12;
+        return measurement;
+    };
+
+    ReplayDataset dataset{};
+    dataset.local_gnss_measurements.push_back(make_good_fix(0, 0.0, 6.0));
+    dataset.local_gnss_measurements.push_back(make_good_fix(1000, 6.0, 6.0));
+    dataset.local_gnss_measurements.push_back(make_good_fix(1500, 9.0, 6.0));
+
+    ReplayRunnerConfig replay_config{};
+    replay_config.enable_wheel_speed_update = false;
+    replay_config.enable_nhc = false;
+    replay_config.enable_static_constraint = false;
+    replay_config.filter.enable_gnss_recovery_warmup = false;
+    replay_config.filter.enable_gnss_reacquisition = false;
+    replay_config.filter.enable_tilt_leveling = false;
+    replay_config.filter.enable_static_tilt_update = false;
+
+    ShortOutageEvaluatorConfig evaluator_config{};
+    evaluator_config.horizons_s = {1.0};
+    evaluator_config.start_stride_s = 0.1;
+    evaluator_config.reference_max_hdop = 2.0;
+    evaluator_config.reference_min_satellites = 8;
+    evaluator_config.reference_min_speed_mps = 5.0;
+    evaluator_config.reference_max_delay_s = 1.5;
+    evaluator_config.reference_average_window_s = 0.6;
+    evaluator_config.reference_average_max_fix_count = 2;
+
+    const auto results = EvaluateShortOutages(
+        dataset,
+        replay_config,
+        evaluator_config,
+        false
+    );
+
+    Require(results.size() == 1, "synthetic short-outage test should produce one window");
+    const auto& result = results.front();
+
+    Require(
+        result.reference_fix_count == 2,
+        "reference averaging should use both good GNSS fixes inside the averaging window"
+    );
+    Require(
+        result.reference_timestamp_ms == 1000,
+        "reference timestamp should stay at the first qualifying GNSS fix"
+    );
+    Require(
+        result.reference_window_end_timestamp_ms == 1500,
+        "reference averaging window should report the last fix actually used"
+    );
+    Require(
+        std::abs(result.ref_n_m - 6.0) < 1e-9,
+        "future GNSS fix should be back-projected before averaging so the reference north stays at 6 m"
+    );
+    Require(
+        std::abs(result.ref_e_m) < 1e-9,
+        "back-projected averaged reference east should stay at zero in this 1D test"
+    );
+}
+
 }  // namespace
 
 int main() {
@@ -971,6 +1049,7 @@ int main() {
         TestDefaultWheelSanityThresholdAllowsHighwaySpeed();
         TestNhcDoesNotDriveTiltInYawOnlyTiltHoldMode();
         TestGnssCourseYawOnlyUpdateDoesNotPullVelocity();
+        TestShortOutageReferenceAverageBackProjectsFutureGnss();
         std::cout << "ins_fusion_core_smoke_tests: all checks passed\n";
         return 0;
     } catch (const std::exception& exception) {

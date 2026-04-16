@@ -63,6 +63,15 @@ REFERENCE_MIN_SATELLITES = 8
 REFERENCE_MIN_SPEED_MPS = 5.0
 REFERENCE_MAX_DELAY_S = 1.5
 
+# 终点参考不再只取单个 GNSS 点，而是：
+# 1. 先找到 horizon 之后第一帧高质量 GNSS
+# 2. 再把这帧之后一小段时间内的高质量 GNSS 一起拿来
+# 3. 后续帧会先回推到“第一帧参考 GNSS 的时刻”再平均
+#
+# 这样能减少 autonomous GNSS 单点抖动对短时失锁统计的污染。
+REFERENCE_AVERAGE_WINDOW_S = 1.0
+REFERENCE_AVERAGE_MAX_FIX_COUNT = 3
+
 
 @dataclass(frozen=True)
 class EventRef:
@@ -456,6 +465,8 @@ def evaluate_short_outages() -> tuple[pd.DataFrame, str]:
     evaluator_config.reference_min_satellites = REFERENCE_MIN_SATELLITES
     evaluator_config.reference_min_speed_mps = REFERENCE_MIN_SPEED_MPS
     evaluator_config.reference_max_delay_s = REFERENCE_MAX_DELAY_S
+    evaluator_config.reference_average_window_s = REFERENCE_AVERAGE_WINDOW_S
+    evaluator_config.reference_average_max_fix_count = REFERENCE_AVERAGE_MAX_FIX_COUNT
 
     print("[1/2] 开始在 C++ 侧评估 5/10/20/30 s 中断窗口...", flush=True)
     results = cpp.evaluate_short_outages_from_logs(
@@ -475,6 +486,7 @@ def evaluate_short_outages() -> tuple[pd.DataFrame, str]:
                 "start_gnss_index": item.start_gnss_index,
                 "horizon_s": item.horizon_s,
                 "reference_timestamp_ms": item.reference_timestamp_ms,
+                "reference_window_end_timestamp_ms": item.reference_window_end_timestamp_ms,
                 "start_n_m": item.start_n_m,
                 "start_e_m": item.start_e_m,
                 "pred_n_m": item.pred_n_m,
@@ -486,6 +498,7 @@ def evaluate_short_outages() -> tuple[pd.DataFrame, str]:
                 "ref_speed_mps": item.ref_speed_mps,
                 "ref_hdop": item.ref_hdop,
                 "ref_satellites": item.ref_satellites,
+                "reference_fix_count": item.reference_fix_count,
                 "course_error_deg": item.course_error_deg,
             }
             for item in results
@@ -515,6 +528,8 @@ def evaluate_short_outages() -> tuple[pd.DataFrame, str]:
         f"- reference_max_hdop: {REFERENCE_MAX_HDOP:.1f}",
         f"- reference_min_satellites: {REFERENCE_MIN_SATELLITES}",
         f"- reference_min_speed_mps: {REFERENCE_MIN_SPEED_MPS:.1f}",
+        f"- reference_average_window_s: {REFERENCE_AVERAGE_WINDOW_S:.1f}",
+        f"- reference_average_max_fix_count: {REFERENCE_AVERAGE_MAX_FIX_COUNT}",
     ]
 
     for horizon_s in OUTAGE_HORIZONS_S:

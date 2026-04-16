@@ -38,6 +38,8 @@ REFERENCE_MAX_HDOP = 2.0
 REFERENCE_MIN_SATELLITES = 8
 REFERENCE_MIN_SPEED_MPS = 5.0
 REFERENCE_MAX_DELAY_S = 1.5
+REFERENCE_AVERAGE_WINDOW_S = 1.0
+REFERENCE_AVERAGE_MAX_FIX_COUNT = 3
 TOP_K_PER_HORIZON = 3
 TRACK_BREAK_GNSS_INNOVATION_M = 100.0
 
@@ -66,6 +68,8 @@ def _evaluate_short_outages(config: cpp.ReplayRunnerConfig) -> pd.DataFrame:
     evaluator_config.reference_min_satellites = REFERENCE_MIN_SATELLITES
     evaluator_config.reference_min_speed_mps = REFERENCE_MIN_SPEED_MPS
     evaluator_config.reference_max_delay_s = REFERENCE_MAX_DELAY_S
+    evaluator_config.reference_average_window_s = REFERENCE_AVERAGE_WINDOW_S
+    evaluator_config.reference_average_max_fix_count = REFERENCE_AVERAGE_MAX_FIX_COUNT
 
     results = cpp.evaluate_short_outages_from_logs(
         str(WHEEL_SPEED_LOG),
@@ -82,6 +86,7 @@ def _evaluate_short_outages(config: cpp.ReplayRunnerConfig) -> pd.DataFrame:
                 "start_gnss_index": item.start_gnss_index,
                 "horizon_s": item.horizon_s,
                 "reference_timestamp_ms": item.reference_timestamp_ms,
+                "reference_window_end_timestamp_ms": item.reference_window_end_timestamp_ms,
                 "start_n_m": item.start_n_m,
                 "start_e_m": item.start_e_m,
                 "pred_n_m": item.pred_n_m,
@@ -93,6 +98,7 @@ def _evaluate_short_outages(config: cpp.ReplayRunnerConfig) -> pd.DataFrame:
                 "ref_speed_mps": item.ref_speed_mps,
                 "ref_hdop": item.ref_hdop,
                 "ref_satellites": item.ref_satellites,
+                "reference_fix_count": item.reference_fix_count,
                 "course_error_deg": item.course_error_deg,
             }
             for item in results
@@ -424,6 +430,8 @@ def main() -> None:
     summary_lines = [
         "=== 全程轨迹叠加摘要 ===",
         f"- config: {describe_replay_config(config)}",
+        f"- reference_average_window_s: {REFERENCE_AVERAGE_WINDOW_S:.1f}",
+        f"- reference_average_max_fix_count: {REFERENCE_AVERAGE_MAX_FIX_COUNT}",
         f"- useful_gnss_count: {len(useful_gnss)}",
         f"- fused_segment_count: {len(track['fused_segments'])}",
         f"- gnss_pos_accept_count: {len(track['accepted_gnss_e'])}",
@@ -452,6 +460,7 @@ def main() -> None:
             "- "
             f"rank={rank + 1}, start_ts={int(row['start_timestamp_ms'])}, "
             f"drift_m={row['drift_m']:.3f}, ref_hdop={row['ref_hdop']:.3f}, "
+            f"reference_fix_count={int(row['reference_fix_count'])}, "
             f"course_error_deg={row['course_error_deg']:.3f}"
         )
 
@@ -461,6 +470,7 @@ def main() -> None:
             "- "
             f"rank={rank + 1}, start_ts={int(row['start_timestamp_ms'])}, "
             f"drift_m={row['drift_m']:.3f}, ref_hdop={row['ref_hdop']:.3f}, "
+            f"reference_fix_count={int(row['reference_fix_count'])}, "
             f"course_error_deg={row['course_error_deg']:.3f}"
         )
 
