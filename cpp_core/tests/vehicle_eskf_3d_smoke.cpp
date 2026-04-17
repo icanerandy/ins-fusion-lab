@@ -416,6 +416,14 @@ void TestTiltLevelingSkipsDuringGnssOutage() {
         "tilt leveling should not enter candidate state during GNSS outage"
     );
     Require(
+        result.debug.motion_context.gnss_outage_active,
+        "motion context should report that GNSS outage is active"
+    );
+    Require(
+        !result.debug.policy_decision.allow_tilt_leveling,
+        "measurement policy should block tilt leveling during GNSS outage"
+    );
+    Require(
         !result.debug.tilt_leveling.applied,
         "tilt leveling should not apply during GNSS outage"
     );
@@ -456,6 +464,14 @@ void TestTiltLevelingRejectsHighForwardAcceleration() {
     Require(
         !result.debug.tilt_leveling.candidate,
         "tilt leveling should reject high forward acceleration as fake low-dynamic motion"
+    );
+    Require(
+        !result.debug.motion_context.low_dynamic_tilt_candidate,
+        "motion context should classify high forward acceleration as non-low-dynamic"
+    );
+    Require(
+        !result.debug.policy_decision.allow_tilt_leveling,
+        "measurement policy should block tilt leveling under high forward acceleration"
     );
     Require(
         !result.debug.tilt_leveling.applied,
@@ -840,6 +856,10 @@ void TestNhcAdaptiveNoiseRelaxesHighTurnConstraint() {
         "adaptive NHC should relax noise and accept this case"
     );
     Require(
+        adaptive_result.debug.policy_decision.nhc_lateral_noise_scale > 1.0,
+        "measurement policy should expose relaxed NHC lateral noise scale"
+    );
+    Require(
         adaptive_result.note.find("NHC noise scale lat x") != std::string::npos,
         "adaptive NHC acceptance note should expose per-axis noise scaling"
     );
@@ -894,6 +914,14 @@ void TestNhcMotionGateSkipsHighTurnConstraint() {
         "NHC motion gate should not accept a skipped update"
     );
     Require(
+        result.debug.motion_context.high_dynamic_turn,
+        "motion context should classify this case as high-dynamic turn"
+    );
+    Require(
+        !result.debug.policy_decision.allow_nhc,
+        "measurement policy should block NHC under high-dynamic turn"
+    );
+    Require(
         result.note.find("high-dynamic motion gate") != std::string::npos,
         "NHC motion gate skip note should explain why update was skipped"
     );
@@ -945,6 +973,14 @@ void TestNhcOutageAwareInitialHoldSkipsEarlyOutage() {
     Require(
         !result.debug.nhc_velocity.accepted,
         "outage-aware initial hold should skip NHC in early outage seconds"
+    );
+    Require(
+        result.debug.motion_context.nhc_outage_initial_hold_active,
+        "motion context should report outage-aware initial hold as active"
+    );
+    Require(
+        !result.debug.policy_decision.allow_nhc,
+        "measurement policy should block NHC during outage initial hold"
     );
     Require(
         result.note.find("outage-aware initial hold") != std::string::npos,

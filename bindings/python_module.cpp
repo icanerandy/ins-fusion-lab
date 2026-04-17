@@ -16,7 +16,9 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
     using ins_fusion::core::GnssQualityLevel;
     using ins_fusion::core::ImuSample;
     using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::MotionContextDebug;
     using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::PolicyDecisionDebug;
     using ins_fusion::core::Quaternion;
     using ins_fusion::core::ReplayDataset;
     using ins_fusion::core::ReplayEventKind;
@@ -168,6 +170,39 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("nis", &TiltLevelingDebug::nis)
         .def_readwrite("gate", &TiltLevelingDebug::gate);
 
+    py::class_<MotionContextDebug>(module, "MotionContextDebug")
+        .def(py::init<>())
+        .def_readwrite("gnss_outage_active", &MotionContextDebug::gnss_outage_active)
+        .def_readwrite("static_candidate", &MotionContextDebug::static_candidate)
+        .def_readwrite(
+            "low_dynamic_tilt_candidate",
+            &MotionContextDebug::low_dynamic_tilt_candidate
+        )
+        .def_readwrite("high_dynamic_turn", &MotionContextDebug::high_dynamic_turn)
+        .def_readwrite(
+            "nhc_outage_initial_hold_active",
+            &MotionContextDebug::nhc_outage_initial_hold_active
+        )
+        .def_readwrite("gnss_outage_duration_s", &MotionContextDebug::gnss_outage_duration_s)
+        .def_readwrite("wheel_speed_mps", &MotionContextDebug::wheel_speed_mps)
+        .def_readwrite("effective_speed_mps", &MotionContextDebug::effective_speed_mps)
+        .def_readwrite("accel_abs_error_mps2", &MotionContextDebug::accel_abs_error_mps2)
+        .def_readwrite(
+            "longitudinal_accel_mps2",
+            &MotionContextDebug::longitudinal_accel_mps2
+        )
+        .def_readwrite("lateral_accel_mps2", &MotionContextDebug::lateral_accel_mps2)
+        .def_readwrite("vertical_accel_mps2", &MotionContextDebug::vertical_accel_mps2)
+        .def_readwrite("gyro_abs_radps", &MotionContextDebug::gyro_abs_radps)
+        .def_readwrite("yaw_rate_radps", &MotionContextDebug::yaw_rate_radps);
+
+    py::class_<PolicyDecisionDebug>(module, "PolicyDecisionDebug")
+        .def(py::init<>())
+        .def_readwrite("allow_nhc", &PolicyDecisionDebug::allow_nhc)
+        .def_readwrite("allow_tilt_leveling", &PolicyDecisionDebug::allow_tilt_leveling)
+        .def_readwrite("nhc_lateral_noise_scale", &PolicyDecisionDebug::nhc_lateral_noise_scale)
+        .def_readwrite("nhc_vertical_noise_scale", &PolicyDecisionDebug::nhc_vertical_noise_scale);
+
     py::class_<FilterDebugRecord>(module, "FilterDebugRecord")
         .def(py::init<>())
         .def_readwrite("timestamp_ms", &FilterDebugRecord::timestamp_ms)
@@ -180,6 +215,8 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("imu_body_accel_mps2", &FilterDebugRecord::imu_body_accel_mps2)
         .def_readwrite("static_detection", &FilterDebugRecord::static_detection)
         .def_readwrite("tilt_leveling", &FilterDebugRecord::tilt_leveling)
+        .def_readwrite("motion_context", &FilterDebugRecord::motion_context)
+        .def_readwrite("policy_decision", &FilterDebugRecord::policy_decision)
         .def_readwrite("gnss_position", &FilterDebugRecord::gnss_position)
         .def_readwrite("gnss_velocity", &FilterDebugRecord::gnss_velocity)
         .def_readwrite("nhc_velocity", &FilterDebugRecord::nhc_velocity)

@@ -831,6 +831,31 @@ public:
     [[nodiscard]] const ErrorMatrix& covariance() const;
 
 private:
+    struct MotionContext {
+        bool has_wheel_sample{false};
+        bool gnss_outage_active{false};
+        bool static_candidate{false};
+        bool low_dynamic_tilt_candidate{false};
+        bool high_dynamic_turn{false};
+        bool nhc_outage_initial_hold_active{false};
+        double gnss_outage_duration_s{0.0};
+        double wheel_speed_mps{0.0};
+        double effective_speed_mps{0.0};
+        double accel_abs_error_mps2{0.0};
+        double longitudinal_accel_mps2{0.0};
+        double lateral_accel_mps2{0.0};
+        double vertical_accel_mps2{0.0};
+        double gyro_abs_radps{0.0};
+        double yaw_rate_radps{0.0};
+    };
+
+    struct MeasurementPolicyDecision {
+        bool allow_nhc{false};
+        bool allow_tilt_leveling{false};
+        double nhc_lateral_noise_scale{1.0};
+        double nhc_vertical_noise_scale{1.0};
+    };
+
     void ResetCovariance();
     void PropagateCovariance(double dt_s);
     void ApplyErrorCorrection(const ErrorVector& dx);
@@ -853,6 +878,23 @@ private:
         const Eigen::Vector3d& body_angular_rate_radps
     ) const;
     [[nodiscard]] Eigen::Matrix3d LeverArmBiasJacobian() const;
+    [[nodiscard]] MotionContext BuildMotionContext(
+        std::int64_t timestamp_ms,
+        const core::ImuSample& imu_body_sample,
+        const core::WheelSpeedSample* wheel_sample,
+        double effective_speed_mps
+    ) const;
+    [[nodiscard]] MeasurementPolicyDecision BuildMeasurementPolicy(
+        const MotionContext& context
+    ) const;
+    void FillMotionContextDebug(
+        const MotionContext& context,
+        core::MotionContextDebug* output
+    ) const;
+    void FillMeasurementPolicyDebug(
+        const MeasurementPolicyDecision& decision,
+        core::PolicyDecisionDebug* output
+    ) const;
     void SyncBodyVelocityFromNominal();
     void SyncNominalVelocityFromBody();
     void FillCovarianceDiag(std::array<double, core::kVehicleEskfErrorStateDim>* output) const;

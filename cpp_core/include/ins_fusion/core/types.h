@@ -143,6 +143,30 @@ struct TiltLevelingDebug {
     double gate{0.0};
 };
 
+struct MotionContextDebug {
+    bool gnss_outage_active{false};
+    bool static_candidate{false};
+    bool low_dynamic_tilt_candidate{false};
+    bool high_dynamic_turn{false};
+    bool nhc_outage_initial_hold_active{false};
+    double gnss_outage_duration_s{0.0};
+    double wheel_speed_mps{0.0};
+    double effective_speed_mps{0.0};
+    double accel_abs_error_mps2{0.0};
+    double longitudinal_accel_mps2{0.0};
+    double lateral_accel_mps2{0.0};
+    double vertical_accel_mps2{0.0};
+    double gyro_abs_radps{0.0};
+    double yaw_rate_radps{0.0};
+};
+
+struct PolicyDecisionDebug {
+    bool allow_nhc{false};
+    bool allow_tilt_leveling{false};
+    double nhc_lateral_noise_scale{1.0};
+    double nhc_vertical_noise_scale{1.0};
+};
+
 struct FilterDebugRecord {
     std::int64_t timestamp_ms{0};
     ReplayEventKind event_kind{ReplayEventKind::kImu};
@@ -154,6 +178,8 @@ struct FilterDebugRecord {
     Vector3 imu_body_accel_mps2{};
     StaticDetectionDebug static_detection{};
     TiltLevelingDebug tilt_leveling{};
+    MotionContextDebug motion_context{};
+    PolicyDecisionDebug policy_decision{};
     VectorMeasurementDebug gnss_position{};
     VectorMeasurementDebug gnss_velocity{};
     VectorMeasurementDebug nhc_velocity{};

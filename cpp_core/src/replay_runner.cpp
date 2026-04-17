@@ -27,6 +27,40 @@ void MergeStaticDetectionDebug(
     }
 }
 
+void MergeMotionContextDebug(
+    core::MotionContextDebug* target,
+    const core::MotionContextDebug& source
+) {
+    if (source.gnss_outage_active ||
+        source.static_candidate ||
+        source.low_dynamic_tilt_candidate ||
+        source.high_dynamic_turn ||
+        source.nhc_outage_initial_hold_active ||
+        source.gnss_outage_duration_s != 0.0 ||
+        source.wheel_speed_mps != 0.0 ||
+        source.effective_speed_mps != 0.0 ||
+        source.accel_abs_error_mps2 != 0.0 ||
+        source.longitudinal_accel_mps2 != 0.0 ||
+        source.lateral_accel_mps2 != 0.0 ||
+        source.vertical_accel_mps2 != 0.0 ||
+        source.gyro_abs_radps != 0.0 ||
+        source.yaw_rate_radps != 0.0) {
+        *target = source;
+    }
+}
+
+void MergePolicyDecisionDebug(
+    core::PolicyDecisionDebug* target,
+    const core::PolicyDecisionDebug& source
+) {
+    if (source.allow_nhc ||
+        source.allow_tilt_leveling ||
+        source.nhc_lateral_noise_scale != 1.0 ||
+        source.nhc_vertical_noise_scale != 1.0) {
+        *target = source;
+    }
+}
+
 core::ReplayStepResult MergeResults(
     const core::ReplayStepResult& first,
     const core::ReplayStepResult& second
@@ -67,6 +101,8 @@ core::ReplayStepResult MergeResults(
     }
 
     MergeStaticDetectionDebug(&merged.debug.static_detection, second.debug.static_detection);
+    MergeMotionContextDebug(&merged.debug.motion_context, second.debug.motion_context);
+    MergePolicyDecisionDebug(&merged.debug.policy_decision, second.debug.policy_decision);
     MergeMeasurementDebug(&merged.debug.gnss_position, second.debug.gnss_position);
     MergeMeasurementDebug(&merged.debug.gnss_velocity, second.debug.gnss_velocity);
     MergeMeasurementDebug(&merged.debug.nhc_velocity, second.debug.nhc_velocity);

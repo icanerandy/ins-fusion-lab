@@ -653,6 +653,16 @@ core::ReplayStepResult VehicleEskf3D::Predict(const core::ImuSample& imu_sample)
     result.debug.imu_body_gyro_radps = imu_body_sample.gyro_radps;
     result.debug.imu_body_accel_mps2 = imu_body_sample.accel_mps2;
     last_body_angular_rate_radps_ = CorrectedBodyAngularRateRadps(imu_body_sample);
+    const MotionContext motion_context = BuildMotionContext(
+        imu_sample.timestamp_ms,
+        imu_body_sample,
+        nullptr,
+        std::abs(body_forward_speed_mps_)
+    );
+    const MeasurementPolicyDecision policy_decision =
+        BuildMeasurementPolicy(motion_context);
+    FillMotionContextDebug(motion_context, &result.debug.motion_context);
+    FillMeasurementPolicyDebug(policy_decision, &result.debug.policy_decision);
 
     if (!state_.initialized) {
         state_.timestamp_ms = imu_sample.timestamp_ms;
@@ -716,27 +726,11 @@ core::ReplayStepResult VehicleEskf3D::Predict(const core::ImuSample& imu_sample)
 
         if (config_.enable_tilt_leveling &&
             config_.tilt_leveling_time_constant_s > 0.0) {
-            const core::Vector3 corrected_accel_mps2 = ToCore(
-                ToEigen(imu_body_sample.accel_mps2) - ToEigen(state_.accel_bias_mps2)
-            );
-            const double accel_abs_error =
-                std::abs(Norm(corrected_accel_mps2) - config_.gravity_mps2);
-            const double abs_longitudinal_accel_mps2 = std::abs(corrected_accel_mps2.x);
-            const double abs_lateral_accel_mps2 = std::abs(corrected_accel_mps2.y);
-            const double gyro_abs_radps = Norm(imu_body_sample.gyro_radps);
-            result.debug.tilt_leveling.accel_abs_error_mps2 = accel_abs_error;
-            result.debug.tilt_leveling.gyro_abs_radps = gyro_abs_radps;
+            result.debug.tilt_leveling.accel_abs_error_mps2 =
+                motion_context.accel_abs_error_mps2;
+            result.debug.tilt_leveling.gyro_abs_radps = motion_context.gyro_abs_radps;
             result.debug.tilt_leveling.gate = config_.tilt_leveling_nis_gate;
-            const bool gnss_availability_gate_passed =
-                !config_.enable_tilt_leveling_only_when_gnss_available ||
-                !gnss_outage_active_;
-            if (gnss_availability_gate_passed &&
-                accel_abs_error <= config_.tilt_leveling_accel_abs_error_mps2 &&
-                abs_longitudinal_accel_mps2 <=
-                    config_.tilt_leveling_longitudinal_accel_threshold_mps2 &&
-                abs_lateral_accel_mps2 <=
-                    config_.tilt_leveling_lateral_accel_threshold_mps2 &&
-                gyro_abs_radps <= config_.tilt_leveling_gyro_abs_threshold_radps) {
+            if (policy_decision.allow_tilt_leveling) {
                 result.debug.tilt_leveling.candidate = true;
 
                 // 低动态 gravity update：
@@ -1055,6 +1049,17 @@ core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
         std::abs(body_velocity_at_vehicle_ref.x()),
         std::abs(wheel_sample.speed_mps * state_.odo_scale)
     );
+    const MotionContext motion_context = BuildMotionContext(
+        timestamp_ms,
+        imu_body_sample,
+        &wheel_sample,
+        effective_speed_mps
+    );
+    const MeasurementPolicyDecision policy_decision =
+        BuildMeasurementPolicy(motion_context);
+    FillMotionContextDebug(motion_context, &result.debug.motion_context);
+    FillMeasurementPolicyDebug(policy_decision, &result.debug.policy_decision);
+
     if (effective_speed_mps < config_.nhc_min_speed_mps) {
         result.note = "skip NHC update: speed below activation threshold";
         FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
@@ -1076,30 +1081,23 @@ core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
     result.debug.nhc_velocity.gate = config_.nhc_nis_gate;
     last_nhc_attempt_timestamp_ms_ = timestamp_ms;
 
-    if (config_.enable_nhc_motion_gate) {
-        const double abs_yaw_rate_radps = std::abs(imu_body_sample.gyro_radps.z);
-        const double abs_lateral_accel_mps2 = std::abs(imu_body_sample.accel_mps2.y);
-
-        if (abs_yaw_rate_radps > config_.nhc_motion_gate_max_gyro_z_radps ||
-            abs_lateral_accel_mps2 > config_.nhc_motion_gate_max_lateral_accel_mps2) {
+    if (!policy_decision.allow_nhc) {
+        if (config_.enable_nhc_motion_gate && motion_context.high_dynamic_turn) {
             result.note =
                 "skip NHC update: high-dynamic motion gate "
-                "(|gyro_z|=" + FormatFixed(abs_yaw_rate_radps, 3) +
-                " rad/s, |a_lat|=" + FormatFixed(abs_lateral_accel_mps2, 3) + " m/s^2)";
-            FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
-            return result;
-        }
-    }
-
-    if (config_.enable_nhc_outage_aware_gate && gnss_outage_active_) {
-        const double outage_age_s = CurrentGnssOutageDurationS(timestamp_ms);
-        if (outage_age_s < config_.nhc_outage_initial_hold_s) {
+                "(|gyro_z|=" + FormatFixed(std::abs(motion_context.yaw_rate_radps), 3) +
+                " rad/s, |a_lat|=" +
+                FormatFixed(std::abs(motion_context.lateral_accel_mps2), 3) + " m/s^2)";
+        } else if (config_.enable_nhc_outage_aware_gate &&
+                   motion_context.nhc_outage_initial_hold_active) {
             result.note =
                 "skip NHC update: outage-aware initial hold (" +
-                FormatFixed(outage_age_s, 2) + " s)";
-            FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
-            return result;
+                FormatFixed(motion_context.gnss_outage_duration_s, 2) + " s)";
+        } else {
+            result.note = "skip NHC update: blocked by measurement policy";
         }
+        FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
+        return result;
     }
 
     const double predicted_lateral_speed = body_velocity_at_vehicle_ref.y();
@@ -1166,70 +1164,11 @@ core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
         H(1, kVelD) = 1.0;
     }
 
-    double nhc_noise_scale = 1.0;
-    if (config_.enable_nhc_adaptive_noise) {
-        const double gyro_ref =
-            std::max(config_.nhc_adaptive_gyro_z_ref_radps, 1e-6);
-        const double lateral_accel_ref =
-            std::max(config_.nhc_adaptive_lateral_accel_ref_mps2, 1e-6);
-
-        const double yaw_rate_ratio =
-            std::abs(imu_body_sample.gyro_radps.z) / gyro_ref;
-        const double lateral_accel_ratio =
-            std::abs(imu_body_sample.accel_mps2.y) / lateral_accel_ref;
-
-        // 自适应放大因子：
-        //   scale = sqrt(1 + r_gz^2 + r_ay^2)
-        //
-        // 含义很直接：
-        // - 直行、低动态时，ratio 很小，scale 接近 1
-        // - 转弯率大、横向加速度大时，scale 自动上升
-        // - 这样 NHC 仍可用，但不再像直线工况那样过硬
-        nhc_noise_scale = std::sqrt(
-            1.0 +
-            yaw_rate_ratio * yaw_rate_ratio +
-            lateral_accel_ratio * lateral_accel_ratio
-        );
-        nhc_noise_scale = std::clamp(
-            nhc_noise_scale,
-            1.0,
-            std::max(1.0, config_.nhc_adaptive_noise_scale_max)
-        );
-    }
-
-    double lateral_noise_scale = nhc_noise_scale;
-    double vertical_noise_scale = nhc_noise_scale;
-
-    if (config_.enable_nhc_relax_lateral_when_gnss_available && !gnss_outage_active_) {
-        lateral_noise_scale *= std::max(
-            1.0,
-            config_.nhc_lateral_noise_scale_when_gnss_available
-        );
-    }
-
-    if (config_.enable_nhc_outage_aware_gate && gnss_outage_active_) {
-        const double outage_age_s = CurrentGnssOutageDurationS(timestamp_ms);
-        const double ramp_s = std::max(config_.nhc_outage_noise_ramp_s, 1e-6);
-        const double hold_s = std::max(config_.nhc_outage_initial_hold_s, 0.0);
-        const double ramp_progress =
-            std::clamp((outage_age_s - hold_s) / ramp_s, 0.0, 1.0);
-        const double outage_scale =
-            1.0 +
-            (std::max(1.0, config_.nhc_outage_initial_noise_scale) - 1.0) *
-            (1.0 - ramp_progress);
-        // outage-aware 只额外放松 lateral，不额外放松 vertical。
-        //
-        // 这样做的原因很务实：
-        // - vertical 约束通常比较“便宜”，对姿态副作用小
-        // - lateral 约束更容易经由 yaw 耦合影响短时轨迹
-        lateral_noise_scale *= outage_scale;
-    }
-
     Eigen::Matrix<double, 2, 2> R = Eigen::Matrix<double, 2, 2>::Zero();
     const double lateral_std_mps =
-        config_.nhc_lateral_velocity_std_mps * lateral_noise_scale;
+        config_.nhc_lateral_velocity_std_mps * policy_decision.nhc_lateral_noise_scale;
     const double vertical_std_mps =
-        config_.nhc_vertical_velocity_std_mps * vertical_noise_scale;
+        config_.nhc_vertical_velocity_std_mps * policy_decision.nhc_vertical_noise_scale;
     R(0, 0) = lateral_std_mps * lateral_std_mps;
     R(1, 1) = vertical_std_mps * vertical_std_mps;
 
@@ -1285,10 +1224,12 @@ core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
     if (!accepted) {
         result.flags.measurement_rejected = true;
         result.note = "reject NHC update: NIS gate failed (" + FormatNis(nis) + ")";
-        if (lateral_noise_scale > 1.05 || vertical_noise_scale > 1.05) {
+        if (policy_decision.nhc_lateral_noise_scale > 1.05 ||
+            policy_decision.nhc_vertical_noise_scale > 1.05) {
             result.note +=
-                " | NHC noise scale lat x" + FormatFixed(lateral_noise_scale, 2) +
-                ", vert x" + FormatFixed(vertical_noise_scale, 2);
+                " | NHC noise scale lat x" +
+                FormatFixed(policy_decision.nhc_lateral_noise_scale, 2) +
+                ", vert x" + FormatFixed(policy_decision.nhc_vertical_noise_scale, 2);
         }
         FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
         return result;
@@ -1301,10 +1242,12 @@ core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
     result.flags.nhc_applied = true;
     result.debug.nhc_velocity.accepted = true;
     result.note = "apply throttled NHC lateral/vertical velocity constraint";
-    if (lateral_noise_scale > 1.05 || vertical_noise_scale > 1.05) {
+    if (policy_decision.nhc_lateral_noise_scale > 1.05 ||
+        policy_decision.nhc_vertical_noise_scale > 1.05) {
         result.note +=
-            " | NHC noise scale lat x" + FormatFixed(lateral_noise_scale, 2) +
-            ", vert x" + FormatFixed(vertical_noise_scale, 2);
+            " | NHC noise scale lat x" +
+            FormatFixed(policy_decision.nhc_lateral_noise_scale, 2) +
+            ", vert x" + FormatFixed(policy_decision.nhc_vertical_noise_scale, 2);
     }
     if (config_.enable_vehicle_reference_lever_arm_compensation &&
         vehicle_ref_to_imu_lever_arm_m_.norm() > 1e-6) {
@@ -1880,15 +1823,21 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
     const core::Vector3 corrected_static_accel_mps2 = ToCore(
         ToEigen(imu_body_sample.accel_mps2) - ToEigen(state_.accel_bias_mps2)
     );
-    const double accel_abs_error =
-        std::abs(Norm(corrected_static_accel_mps2) - config_.gravity_mps2);
-    const double gyro_abs_radps = config_.enable_full_3d_nominal_attitude
-        ? Norm(imu_body_sample.gyro_radps)
-        : std::abs(imu_body_sample.gyro_radps.z);
-    const bool static_detected =
-        std::abs(wheel_sample.speed_mps) < config_.static_speed_threshold_mps &&
-        accel_abs_error < config_.static_accel_abs_error_mps2 &&
-        gyro_abs_radps < config_.static_gyro_threshold_radps;
+    const double static_effective_speed_mps =
+        std::max(std::abs(body_forward_speed_mps_), std::abs(wheel_sample.speed_mps * state_.odo_scale));
+    const MotionContext motion_context = BuildMotionContext(
+        imu_sample.timestamp_ms,
+        imu_body_sample,
+        &wheel_sample,
+        static_effective_speed_mps
+    );
+    const MeasurementPolicyDecision policy_decision =
+        BuildMeasurementPolicy(motion_context);
+    FillMotionContextDebug(motion_context, &result.debug.motion_context);
+    FillMeasurementPolicyDebug(policy_decision, &result.debug.policy_decision);
+    const double accel_abs_error = motion_context.accel_abs_error_mps2;
+    const double gyro_abs_radps = motion_context.gyro_abs_radps;
+    const bool static_detected = motion_context.static_candidate;
 
     result.debug.static_detection.detected = static_detected;
     result.debug.static_detection.wheel_speed_mps = wheel_sample.speed_mps;
@@ -2422,6 +2371,155 @@ void VehicleEskf3D::ApplyGnssReacquisitionReset(const core::LocalGnssMeasurement
     if (config_.gnss_reacquire_reset_covariance) {
         ResetCovariance();
     }
+}
+
+VehicleEskf3D::MotionContext VehicleEskf3D::BuildMotionContext(
+    std::int64_t timestamp_ms,
+    const core::ImuSample& imu_body_sample,
+    const core::WheelSpeedSample* wheel_sample,
+    double effective_speed_mps
+) const {
+    MotionContext context{};
+    context.has_wheel_sample = wheel_sample != nullptr && wheel_sample->valid;
+    context.gnss_outage_active = gnss_outage_active_;
+    context.gnss_outage_duration_s = CurrentGnssOutageDurationS(timestamp_ms);
+    context.wheel_speed_mps =
+        context.has_wheel_sample ? wheel_sample->speed_mps : 0.0;
+    context.effective_speed_mps = effective_speed_mps;
+
+    const core::Vector3 corrected_accel_mps2 = ToCore(
+        ToEigen(imu_body_sample.accel_mps2) - ToEigen(state_.accel_bias_mps2)
+    );
+    context.accel_abs_error_mps2 =
+        std::abs(Norm(corrected_accel_mps2) - config_.gravity_mps2);
+    context.longitudinal_accel_mps2 = imu_body_sample.accel_mps2.x;
+    context.lateral_accel_mps2 = imu_body_sample.accel_mps2.y;
+    context.vertical_accel_mps2 = imu_body_sample.accel_mps2.z;
+    context.gyro_abs_radps = config_.enable_full_3d_nominal_attitude
+        ? Norm(imu_body_sample.gyro_radps)
+        : std::abs(imu_body_sample.gyro_radps.z);
+    context.yaw_rate_radps = imu_body_sample.gyro_radps.z;
+
+    context.static_candidate =
+        context.has_wheel_sample &&
+        std::abs(context.wheel_speed_mps) < config_.static_speed_threshold_mps &&
+        context.accel_abs_error_mps2 < config_.static_accel_abs_error_mps2 &&
+        context.gyro_abs_radps < config_.static_gyro_threshold_radps;
+
+    context.low_dynamic_tilt_candidate =
+        context.accel_abs_error_mps2 <= config_.tilt_leveling_accel_abs_error_mps2 &&
+        std::abs(corrected_accel_mps2.x) <=
+            config_.tilt_leveling_longitudinal_accel_threshold_mps2 &&
+        std::abs(corrected_accel_mps2.y) <=
+            config_.tilt_leveling_lateral_accel_threshold_mps2 &&
+        context.gyro_abs_radps <= config_.tilt_leveling_gyro_abs_threshold_radps;
+
+    context.high_dynamic_turn =
+        std::abs(context.yaw_rate_radps) > config_.nhc_motion_gate_max_gyro_z_radps ||
+        std::abs(context.lateral_accel_mps2) > config_.nhc_motion_gate_max_lateral_accel_mps2;
+
+    context.nhc_outage_initial_hold_active =
+        config_.enable_nhc_outage_aware_gate &&
+        context.gnss_outage_active &&
+        context.gnss_outage_duration_s < config_.nhc_outage_initial_hold_s;
+
+    return context;
+}
+
+VehicleEskf3D::MeasurementPolicyDecision VehicleEskf3D::BuildMeasurementPolicy(
+    const MotionContext& context
+) const {
+    MeasurementPolicyDecision decision{};
+
+    decision.allow_tilt_leveling =
+        config_.enable_full_3d_nominal_attitude &&
+        config_.enable_tilt_leveling &&
+        config_.tilt_leveling_time_constant_s > 0.0 &&
+        context.low_dynamic_tilt_candidate &&
+        (!config_.enable_tilt_leveling_only_when_gnss_available ||
+         !context.gnss_outage_active);
+
+    decision.allow_nhc =
+        context.has_wheel_sample &&
+        context.effective_speed_mps >= config_.nhc_min_speed_mps &&
+        (!config_.enable_nhc_motion_gate || !context.high_dynamic_turn) &&
+        (!config_.enable_nhc_outage_aware_gate || !context.nhc_outage_initial_hold_active);
+
+    double nhc_noise_scale = 1.0;
+    if (config_.enable_nhc_adaptive_noise) {
+        const double gyro_ref =
+            std::max(config_.nhc_adaptive_gyro_z_ref_radps, 1e-6);
+        const double lateral_accel_ref =
+            std::max(config_.nhc_adaptive_lateral_accel_ref_mps2, 1e-6);
+
+        const double yaw_rate_ratio = std::abs(context.yaw_rate_radps) / gyro_ref;
+        const double lateral_accel_ratio =
+            std::abs(context.lateral_accel_mps2) / lateral_accel_ref;
+        nhc_noise_scale = std::sqrt(
+            1.0 +
+            yaw_rate_ratio * yaw_rate_ratio +
+            lateral_accel_ratio * lateral_accel_ratio
+        );
+        nhc_noise_scale = std::clamp(
+            nhc_noise_scale,
+            1.0,
+            std::max(1.0, config_.nhc_adaptive_noise_scale_max)
+        );
+    }
+
+    decision.nhc_lateral_noise_scale = nhc_noise_scale;
+    decision.nhc_vertical_noise_scale = nhc_noise_scale;
+
+    if (config_.enable_nhc_relax_lateral_when_gnss_available && !context.gnss_outage_active) {
+        decision.nhc_lateral_noise_scale *= std::max(
+            1.0,
+            config_.nhc_lateral_noise_scale_when_gnss_available
+        );
+    }
+
+    if (config_.enable_nhc_outage_aware_gate && context.gnss_outage_active) {
+        const double ramp_s = std::max(config_.nhc_outage_noise_ramp_s, 1e-6);
+        const double hold_s = std::max(config_.nhc_outage_initial_hold_s, 0.0);
+        const double ramp_progress =
+            std::clamp((context.gnss_outage_duration_s - hold_s) / ramp_s, 0.0, 1.0);
+        const double outage_scale =
+            1.0 +
+            (std::max(1.0, config_.nhc_outage_initial_noise_scale) - 1.0) *
+            (1.0 - ramp_progress);
+        decision.nhc_lateral_noise_scale *= outage_scale;
+    }
+
+    return decision;
+}
+
+void VehicleEskf3D::FillMotionContextDebug(
+    const MotionContext& context,
+    core::MotionContextDebug* output
+) const {
+    output->gnss_outage_active = context.gnss_outage_active;
+    output->static_candidate = context.static_candidate;
+    output->low_dynamic_tilt_candidate = context.low_dynamic_tilt_candidate;
+    output->high_dynamic_turn = context.high_dynamic_turn;
+    output->nhc_outage_initial_hold_active = context.nhc_outage_initial_hold_active;
+    output->gnss_outage_duration_s = context.gnss_outage_duration_s;
+    output->wheel_speed_mps = context.wheel_speed_mps;
+    output->effective_speed_mps = context.effective_speed_mps;
+    output->accel_abs_error_mps2 = context.accel_abs_error_mps2;
+    output->longitudinal_accel_mps2 = context.longitudinal_accel_mps2;
+    output->lateral_accel_mps2 = context.lateral_accel_mps2;
+    output->vertical_accel_mps2 = context.vertical_accel_mps2;
+    output->gyro_abs_radps = context.gyro_abs_radps;
+    output->yaw_rate_radps = context.yaw_rate_radps;
+}
+
+void VehicleEskf3D::FillMeasurementPolicyDebug(
+    const MeasurementPolicyDecision& decision,
+    core::PolicyDecisionDebug* output
+) const {
+    output->allow_nhc = decision.allow_nhc;
+    output->allow_tilt_leveling = decision.allow_tilt_leveling;
+    output->nhc_lateral_noise_scale = decision.nhc_lateral_noise_scale;
+    output->nhc_vertical_noise_scale = decision.nhc_vertical_noise_scale;
 }
 
 core::ImuSample VehicleEskf3D::TransformImuSampleToVehicleFrame(
