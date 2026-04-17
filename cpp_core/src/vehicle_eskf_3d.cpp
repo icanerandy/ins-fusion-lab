@@ -721,11 +721,21 @@ core::ReplayStepResult VehicleEskf3D::Predict(const core::ImuSample& imu_sample)
             );
             const double accel_abs_error =
                 std::abs(Norm(corrected_accel_mps2) - config_.gravity_mps2);
+            const double abs_longitudinal_accel_mps2 = std::abs(corrected_accel_mps2.x);
+            const double abs_lateral_accel_mps2 = std::abs(corrected_accel_mps2.y);
             const double gyro_abs_radps = Norm(imu_body_sample.gyro_radps);
             result.debug.tilt_leveling.accel_abs_error_mps2 = accel_abs_error;
             result.debug.tilt_leveling.gyro_abs_radps = gyro_abs_radps;
             result.debug.tilt_leveling.gate = config_.tilt_leveling_nis_gate;
-            if (accel_abs_error <= config_.tilt_leveling_accel_abs_error_mps2 &&
+            const bool gnss_availability_gate_passed =
+                !config_.enable_tilt_leveling_only_when_gnss_available ||
+                !gnss_outage_active_;
+            if (gnss_availability_gate_passed &&
+                accel_abs_error <= config_.tilt_leveling_accel_abs_error_mps2 &&
+                abs_longitudinal_accel_mps2 <=
+                    config_.tilt_leveling_longitudinal_accel_threshold_mps2 &&
+                abs_lateral_accel_mps2 <=
+                    config_.tilt_leveling_lateral_accel_threshold_mps2 &&
                 gyro_abs_radps <= config_.tilt_leveling_gyro_abs_threshold_radps) {
                 result.debug.tilt_leveling.candidate = true;
 

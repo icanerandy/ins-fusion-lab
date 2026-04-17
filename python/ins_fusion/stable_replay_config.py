@@ -135,6 +135,14 @@ def build_stable_replay_config(
         "INS_FUSION_TILT_LEVELING_ACCEL_ABS_ERROR_MPS2",
         filter_config.tilt_leveling_accel_abs_error_mps2,
     )
+    filter_config.tilt_leveling_longitudinal_accel_threshold_mps2 = env_float(
+        "INS_FUSION_TILT_LEVELING_LONGITUDINAL_ACCEL_THRESHOLD_MPS2",
+        filter_config.tilt_leveling_longitudinal_accel_threshold_mps2,
+    )
+    filter_config.tilt_leveling_lateral_accel_threshold_mps2 = env_float(
+        "INS_FUSION_TILT_LEVELING_LATERAL_ACCEL_THRESHOLD_MPS2",
+        filter_config.tilt_leveling_lateral_accel_threshold_mps2,
+    )
     filter_config.tilt_leveling_gyro_abs_threshold_radps = env_float(
         "INS_FUSION_TILT_LEVELING_GYRO_ABS_THRESHOLD_RADPS",
         filter_config.tilt_leveling_gyro_abs_threshold_radps,
@@ -152,6 +160,10 @@ def build_stable_replay_config(
     filter_config.tilt_leveling_nis_gate = env_float(
         "INS_FUSION_TILT_LEVELING_NIS_GATE",
         filter_config.tilt_leveling_nis_gate,
+    )
+    filter_config.enable_tilt_leveling_only_when_gnss_available = env_flag(
+        "INS_FUSION_ENABLE_TILT_LEVELING_ONLY_WHEN_GNSS_AVAILABLE",
+        filter_config.enable_tilt_leveling_only_when_gnss_available,
     )
     filter_config.static_gyro_bias_blend_alpha = env_float(
         "INS_FUSION_STATIC_GYRO_BIAS_BLEND_ALPHA",

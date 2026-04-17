@@ -156,6 +156,20 @@ struct VehicleEskf3DConfig {
     // 0.15 m/s^2 虽然更保守，但对当前 3D 实验链路更稳。
     double tilt_leveling_accel_abs_error_mps2{0.15};
 
+    // 允许参与低动态 gravity update 的车体系前向加速度门限，默认 0.20 m/s^2。
+    //
+    // 只看 ||a|-g| 还不够，因为车辆沿前向平稳加速/减速时，
+    // 向量模长仍可能接近 g，但 accel x 分量已经明显不再像“纯重力”。
+    //
+    // 这个门限的职责就是专门挡住这类假低动态。
+    double tilt_leveling_longitudinal_accel_threshold_mps2{0.20};
+
+    // 允许参与低动态 gravity update 的车体系横向加速度门限，默认 0.15 m/s^2。
+    //
+    // 对车辆来说，横向加速度一旦起来，往往就意味着转弯、并线或轻微侧偏。
+    // 这时即便 gyro 范数还不算特别大，也不适合继续把 accel 当成准重力参考。
+    double tilt_leveling_lateral_accel_threshold_mps2{0.15};
+
     // 允许参与低频调平的角速度范数门限，默认 0.05 rad/s。
     // 这个门限同样比早期版本更严格。
     // 工程意义是：只有在车辆角运动也足够平缓时，才允许用加速度计慢慢修正 tilt，
@@ -191,6 +205,21 @@ struct VehicleEskf3DConfig {
     // 含义和其它单次量测门控一致：
     // - 量测和当前状态冲突太大时，宁可拒绝，也不让它硬改姿态
     double tilt_leveling_nis_gate{16.0};
+
+    // 是否只在 GNSS 在线时允许低动态 gravity update，默认 true。
+    //
+    // 当前短时失锁评估已经给出一个非常明确的信号：
+    // - 低动态 gravity update 对 5/10 s 可能有帮助
+    // - 但在更长 outage 里，如果它继续持续工作，反而可能慢慢把 tilt 拉偏
+    //
+    // 因此默认策略改成：
+    // - GNSS 在线时，可以把它当成“路上轻轻扶正”的辅助
+    // - 一旦进入 GNSS outage，就先让它闭嘴
+    //
+    // 这样更符合当前工程目标：
+    // - 先保住 outage 前的姿态起点
+    // - 不在隧道深处继续拿不太可靠的 accel 去慢慢改姿态
+    bool enable_tilt_leveling_only_when_gnss_available{true};
 
     // 车体系侧向速度衰减时间常数，默认 0.5 s。
     // 这是当前“更细致 nominal 传播”里的一个关键工程折中：

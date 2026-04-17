@@ -244,6 +244,14 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             &VehicleEskf3DConfig::tilt_leveling_accel_abs_error_mps2
         )
         .def_readwrite(
+            "tilt_leveling_longitudinal_accel_threshold_mps2",
+            &VehicleEskf3DConfig::tilt_leveling_longitudinal_accel_threshold_mps2
+        )
+        .def_readwrite(
+            "tilt_leveling_lateral_accel_threshold_mps2",
+            &VehicleEskf3DConfig::tilt_leveling_lateral_accel_threshold_mps2
+        )
+        .def_readwrite(
             "tilt_leveling_gyro_abs_threshold_radps",
             &VehicleEskf3DConfig::tilt_leveling_gyro_abs_threshold_radps
         )
@@ -253,6 +261,10 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         )
         .def_readwrite("tilt_leveling_std_rad", &VehicleEskf3DConfig::tilt_leveling_std_rad)
         .def_readwrite("tilt_leveling_nis_gate", &VehicleEskf3DConfig::tilt_leveling_nis_gate)
+        .def_readwrite(
+            "enable_tilt_leveling_only_when_gnss_available",
+            &VehicleEskf3DConfig::enable_tilt_leveling_only_when_gnss_available
+        )
         .def_readwrite(
             "lateral_velocity_decay_time_constant_s",
             &VehicleEskf3DConfig::lateral_velocity_decay_time_constant_s

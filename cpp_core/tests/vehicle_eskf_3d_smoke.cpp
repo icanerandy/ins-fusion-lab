@@ -378,6 +378,91 @@ void TestTiltLevelingKalmanUpdateReducesLowDynamicTiltError() {
     );
 }
 
+void TestTiltLevelingSkipsDuringGnssOutage() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_tilt_leveling = true;
+    config.enable_static_tilt_update = false;
+    config.enable_tilt_leveling_only_when_gnss_available = true;
+    config.tilt_leveling_accel_abs_error_mps2 = 0.10;
+    config.tilt_leveling_longitudinal_accel_threshold_mps2 = 0.10;
+    config.tilt_leveling_lateral_accel_threshold_mps2 = 0.10;
+    config.tilt_leveling_gyro_abs_threshold_radps = 0.02;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.q_nb = QuaternionFromRollPitchYaw(8.0 * kPi / 180.0, 0.0, 0.0);
+    filter.Initialize(state);
+    filter.SetGnssAvailability(false, 0);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 20;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -config.gravity_mps2};
+
+    const auto result = filter.Predict(imu);
+    Require(
+        !result.debug.tilt_leveling.candidate,
+        "tilt leveling should not enter candidate state during GNSS outage"
+    );
+    Require(
+        !result.debug.tilt_leveling.applied,
+        "tilt leveling should not apply during GNSS outage"
+    );
+}
+
+void TestTiltLevelingRejectsHighForwardAcceleration() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_tilt_leveling = true;
+    config.enable_static_tilt_update = false;
+    config.enable_tilt_leveling_only_when_gnss_available = false;
+    config.tilt_leveling_accel_abs_error_mps2 = 0.20;
+    config.tilt_leveling_longitudinal_accel_threshold_mps2 = 0.10;
+    config.tilt_leveling_lateral_accel_threshold_mps2 = 0.10;
+    config.tilt_leveling_gyro_abs_threshold_radps = 0.02;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.q_nb = QuaternionFromRollPitchYaw(8.0 * kPi / 180.0, 0.0, 0.0);
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 20;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.30, 0.0, -config.gravity_mps2};
+
+    const auto result = filter.Predict(imu);
+    Require(
+        !result.debug.tilt_leveling.candidate,
+        "tilt leveling should reject high forward acceleration as fake low-dynamic motion"
+    );
+    Require(
+        !result.debug.tilt_leveling.applied,
+        "tilt leveling should not apply under high forward acceleration"
+    );
+}
+
 void TestGnssRecoveryWarmupSkipsEdgeFixes() {
     using ins_fusion::core::LocalGnssMeasurement;
     using ins_fusion::core::NominalState3D;
@@ -1307,6 +1392,8 @@ int main() {
         TestStaticTiltHardResetPreservesYaw();
         TestStaticGravityUpdateUsesAccelBiasToReduceFalseTilt();
         TestTiltLevelingKalmanUpdateReducesLowDynamicTiltError();
+        TestTiltLevelingSkipsDuringGnssOutage();
+        TestTiltLevelingRejectsHighForwardAcceleration();
         TestGnssRecoveryWarmupSkipsEdgeFixes();
         TestGnssRecoverySoftStartHoldsVelocityAndCourse();
         TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis();
