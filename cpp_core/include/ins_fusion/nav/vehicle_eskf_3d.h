@@ -321,6 +321,48 @@ struct VehicleEskf3DConfig {
     // 这里故意设得比高质量 heading 观测更松，强调“可用但不能无脑重信”。
     double gnss_course_std_rad{10.0 * 3.14159265358979323846 / 180.0};
 
+    // 是否启用“GNSS 位置对齐增强”，默认 true。
+    //
+    // 这一项针对的不是“GNSS 点突然离群被拒掉”，
+    // 而是另一类更隐蔽的问题：
+    // - GNSS 位置创新长期保持在 20~40 m 量级
+    // - 速度和航向却基本一致
+    // - GNSS position update 虽然每次都被 accepted
+    // - 但由于位置量测噪声建模偏保守，状态并没有被真正拉回 GNSS 附近
+    //
+    // 大白话：
+    // - 方向和速度都已经对上了
+    // - 但绝对位置还一直差一大截
+    // - 这时就别继续“轻轻地拉”，而是该更积极一点对齐位置
+    bool enable_gnss_position_alignment_assist{true};
+
+    // 触发位置对齐增强所需的最小位置创新范数，默认 20 m。
+    // 低于这个量级时，仍然按正常 GNSS 位置更新处理，不额外加力。
+    double gnss_position_alignment_innovation_threshold_m{20.0};
+
+    // 触发位置对齐增强所需的最大 GNSS velocity NIS，默认 1.0。
+    // 含义是：只有当速度和当前状态已经很一致时，才认为“位置偏差更像纯平移偏差”。
+    double gnss_position_alignment_velocity_nis_threshold{1.0};
+
+    // 触发位置对齐增强所需的最大 GNSS course NIS，默认 1.0。
+    // 含义同上：航向方向已经基本对齐，才值得更积极地拉位置。
+    double gnss_position_alignment_course_nis_threshold{1.0};
+
+    // 连续满足位置对齐增强条件的最少 fix 数，默认 3。
+    // 这一步是为了避免单帧偶然大创新就触发更激进的位置拉回。
+    int gnss_position_alignment_min_consecutive_fixes{3};
+
+    // 位置对齐增强触发后，对 GNSS 位置量测标准差施加的缩放倍数，默认 0.35。
+    // 小于 1 表示增强位置更新拉回力度。
+    double gnss_position_alignment_position_std_scale{0.35};
+
+    // 位置对齐增强要求的最大 HDOP，默认 2.0。
+    // 只有 GNSS 本身质量还过得去，才允许加力拉回。
+    double gnss_position_alignment_max_hdop{2.0};
+
+    // 位置对齐增强要求的最少卫星数，默认 8。
+    int gnss_position_alignment_min_satellites{8};
+
     // 是否在 GNSS 位置 / 速度更新时，保护 odo_scale 不被“协方差侧门”直接改写，默认 true。
     //
     // 这项保护是针对当前真实日志里一个非常具体的问题加的：
@@ -860,6 +902,7 @@ private:
     void PropagateCovariance(double dt_s);
     void ApplyErrorCorrection(const ErrorVector& dx);
     void ResetGnssReacquisitionCounters();
+    void ResetGnssPositionAlignmentAssistState();
     void ResetGnssRecoveryWarmupState();
     bool IsGnssRecoveryStableFix(const core::LocalGnssMeasurement& gnss) const;
     bool IsGnssReacquisitionCandidate(const core::LocalGnssMeasurement& gnss) const;
@@ -915,6 +958,7 @@ private:
     ErrorMatrix covariance_{ErrorMatrix::Identity()};
     int consecutive_gnss_position_rejects_{0};
     int consecutive_gnss_reacquire_candidates_{0};
+    int consecutive_gnss_position_alignment_candidates_{0};
     int consecutive_gnss_recovery_stable_fixes_{0};
     bool last_gnss_fix_useful_{false};
     bool gnss_outage_active_{false};

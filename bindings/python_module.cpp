@@ -326,6 +326,38 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("gnss_velocity_std_mps", &VehicleEskf3DConfig::gnss_velocity_std_mps)
         .def_readwrite("gnss_course_std_rad", &VehicleEskf3DConfig::gnss_course_std_rad)
         .def_readwrite(
+            "enable_gnss_position_alignment_assist",
+            &VehicleEskf3DConfig::enable_gnss_position_alignment_assist
+        )
+        .def_readwrite(
+            "gnss_position_alignment_innovation_threshold_m",
+            &VehicleEskf3DConfig::gnss_position_alignment_innovation_threshold_m
+        )
+        .def_readwrite(
+            "gnss_position_alignment_velocity_nis_threshold",
+            &VehicleEskf3DConfig::gnss_position_alignment_velocity_nis_threshold
+        )
+        .def_readwrite(
+            "gnss_position_alignment_course_nis_threshold",
+            &VehicleEskf3DConfig::gnss_position_alignment_course_nis_threshold
+        )
+        .def_readwrite(
+            "gnss_position_alignment_min_consecutive_fixes",
+            &VehicleEskf3DConfig::gnss_position_alignment_min_consecutive_fixes
+        )
+        .def_readwrite(
+            "gnss_position_alignment_position_std_scale",
+            &VehicleEskf3DConfig::gnss_position_alignment_position_std_scale
+        )
+        .def_readwrite(
+            "gnss_position_alignment_max_hdop",
+            &VehicleEskf3DConfig::gnss_position_alignment_max_hdop
+        )
+        .def_readwrite(
+            "gnss_position_alignment_min_satellites",
+            &VehicleEskf3DConfig::gnss_position_alignment_min_satellites
+        )
+        .def_readwrite(
             "enable_gnss_odo_scale_protection",
             &VehicleEskf3DConfig::enable_gnss_odo_scale_protection
         )

@@ -76,6 +76,42 @@ def build_stable_replay_config(
         "INS_FUSION_WHEEL_REJECT_SPEED_MPS",
         filter_config.wheel_reject_speed_mps,
     )
+    filter_config.enable_gnss_position_alignment_assist = env_flag(
+        "INS_FUSION_ENABLE_GNSS_POSITION_ALIGNMENT_ASSIST",
+        filter_config.enable_gnss_position_alignment_assist,
+    )
+    filter_config.gnss_position_alignment_innovation_threshold_m = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_INNOVATION_THRESHOLD_M",
+        filter_config.gnss_position_alignment_innovation_threshold_m,
+    )
+    filter_config.gnss_position_alignment_velocity_nis_threshold = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_VELOCITY_NIS_THRESHOLD",
+        filter_config.gnss_position_alignment_velocity_nis_threshold,
+    )
+    filter_config.gnss_position_alignment_course_nis_threshold = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_COURSE_NIS_THRESHOLD",
+        filter_config.gnss_position_alignment_course_nis_threshold,
+    )
+    filter_config.gnss_position_alignment_min_consecutive_fixes = int(
+        env_float(
+            "INS_FUSION_GNSS_POSITION_ALIGNMENT_MIN_CONSECUTIVE_FIXES",
+            float(filter_config.gnss_position_alignment_min_consecutive_fixes),
+        )
+    )
+    filter_config.gnss_position_alignment_position_std_scale = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_POSITION_STD_SCALE",
+        filter_config.gnss_position_alignment_position_std_scale,
+    )
+    filter_config.gnss_position_alignment_max_hdop = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_MAX_HDOP",
+        filter_config.gnss_position_alignment_max_hdop,
+    )
+    filter_config.gnss_position_alignment_min_satellites = int(
+        env_float(
+            "INS_FUSION_GNSS_POSITION_ALIGNMENT_MIN_SATELLITES",
+            float(filter_config.gnss_position_alignment_min_satellites),
+        )
+    )
 
     # 这组三轴安装角来自当前这套日志上的已知稳定工作点。
     filter_config.imu_to_vehicle_roll_rad = math.radians(

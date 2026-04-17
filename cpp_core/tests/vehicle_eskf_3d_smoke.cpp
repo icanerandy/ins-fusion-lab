@@ -786,6 +786,84 @@ void TestGnssRecoverySoftStartDoesNotLoosenPositionGate() {
     );
 }
 
+void TestGnssPositionAlignmentAssistStrengthensLargeConsistentOffsetCorrection() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    const auto run_filter = [](bool enable_alignment_assist) {
+        VehicleEskf3DConfig config{};
+        config.enable_gnss_recovery_warmup = false;
+        config.enable_gnss_recovery_soft_start = false;
+        config.enable_gnss_reacquisition = false;
+        config.enable_tilt_leveling = false;
+        config.enable_static_tilt_update = false;
+        config.enable_gnss_position_alignment_assist = enable_alignment_assist;
+        config.gnss_position_alignment_innovation_threshold_m = 20.0;
+        config.gnss_position_alignment_velocity_nis_threshold = 1.0;
+        config.gnss_position_alignment_course_nis_threshold = 1.0;
+        config.gnss_position_alignment_min_consecutive_fixes = 3;
+        config.gnss_position_alignment_position_std_scale = 0.20;
+        config.gnss_position_alignment_max_hdop = 2.0;
+        config.gnss_position_alignment_min_satellites = 8;
+
+        VehicleEskf3D filter{config};
+
+        LocalGnssMeasurement init_fix{};
+        init_fix.timestamp_ms = 0;
+        init_fix.useful = true;
+        init_fix.has_position = true;
+        init_fix.has_velocity = true;
+        init_fix.position_ned_m = ins_fusion::core::Vector3{0.0, 0.0, 0.0};
+        init_fix.velocity_ned_mps = ins_fusion::core::Vector3{10.0, 0.0, 0.0};
+        init_fix.hdop = 1.0;
+        init_fix.satellites_used = 12;
+        filter.UpdateGnssPosition(init_fix);
+
+        ins_fusion::core::ReplayStepResult last_result{};
+        bool assist_seen = false;
+        for (int step = 1; step <= 4; ++step) {
+            LocalGnssMeasurement fix = init_fix;
+            fix.timestamp_ms = step * 1000;
+            fix.position_ned_m = ins_fusion::core::Vector3{
+                60.0 + static_cast<double>(step),
+                0.0,
+                0.0,
+            };
+            last_result = filter.UpdateGnssPosition(fix);
+            assist_seen =
+                assist_seen ||
+                last_result.note.find("position alignment assist") != std::string::npos;
+        }
+        return std::make_pair(last_result, assist_seen);
+    };
+
+    const auto [without_assist, without_assist_seen] = run_filter(false);
+    const auto [with_assist, with_assist_seen] = run_filter(true);
+
+    const double without_position_error_m =
+        std::abs(without_assist.state.position_ned_m.x - 64.0);
+    const double with_position_error_m =
+        std::abs(with_assist.state.position_ned_m.x - 64.0);
+
+    Require(
+        with_assist.debug.gnss_position.accepted,
+        "gnss position alignment assist smoke test should still accept gnss position"
+    );
+    Require(
+        !without_assist_seen,
+        "gnss position alignment assist note should not appear when feature is disabled"
+    );
+    Require(
+        with_assist_seen,
+        "gnss position alignment assist should explain when stronger pull is activated"
+    );
+    Require(
+        with_position_error_m < without_position_error_m,
+        "gnss position alignment assist should pull position closer to consistent high-quality GNSS"
+    );
+}
+
 void TestNhcAdaptiveNoiseRelaxesHighTurnConstraint() {
     using ins_fusion::core::ImuSample;
     using ins_fusion::core::NominalState3D;
@@ -1434,6 +1512,7 @@ int main() {
         TestGnssRecoverySoftStartHoldsVelocityAndCourse();
         TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis();
         TestGnssRecoverySoftStartDoesNotLoosenPositionGate();
+        TestGnssPositionAlignmentAssistStrengthensLargeConsistentOffsetCorrection();
         TestNhcAdaptiveNoiseRelaxesHighTurnConstraint();
         TestNhcMotionGateSkipsHighTurnConstraint();
         TestNhcOutageAwareInitialHoldSkipsEarlyOutage();
