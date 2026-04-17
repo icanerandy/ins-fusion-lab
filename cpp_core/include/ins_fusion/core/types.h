@@ -143,6 +143,13 @@ struct TiltLevelingDebug {
     double gate{0.0};
 };
 
+struct ForwardAccelPropagationDebug {
+    bool candidate{false};
+    bool applied{false};
+    double wheel_age_s{0.0};
+    double forward_linear_accel_mps2{0.0};
+};
+
 struct MotionContextDebug {
     bool gnss_outage_active{false};
     bool static_candidate{false};
@@ -178,6 +185,7 @@ struct FilterDebugRecord {
     Vector3 imu_body_accel_mps2{};
     StaticDetectionDebug static_detection{};
     TiltLevelingDebug tilt_leveling{};
+    ForwardAccelPropagationDebug forward_accel_propagation{};
     MotionContextDebug motion_context{};
     PolicyDecisionDebug policy_decision{};
     VectorMeasurementDebug gnss_position{};

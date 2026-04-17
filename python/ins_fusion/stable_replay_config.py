@@ -60,6 +60,22 @@ def build_stable_replay_config(
         "INS_FUSION_ENABLE_TILT_LEVELING",
         False,
     )
+    filter_config.enable_forward_accel_propagation = env_flag(
+        "INS_FUSION_ENABLE_FORWARD_ACCEL_PROPAGATION",
+        filter_config.enable_forward_accel_propagation,
+    )
+    filter_config.forward_accel_propagation_max_wheel_age_s = env_float(
+        "INS_FUSION_FORWARD_ACCEL_PROPAGATION_MAX_WHEEL_AGE_S",
+        filter_config.forward_accel_propagation_max_wheel_age_s,
+    )
+    filter_config.forward_accel_propagation_min_speed_mps = env_float(
+        "INS_FUSION_FORWARD_ACCEL_PROPAGATION_MIN_SPEED_MPS",
+        filter_config.forward_accel_propagation_min_speed_mps,
+    )
+    filter_config.forward_accel_propagation_max_abs_accel_mps2 = env_float(
+        "INS_FUSION_FORWARD_ACCEL_PROPAGATION_MAX_ABS_ACCEL_MPS2",
+        filter_config.forward_accel_propagation_max_abs_accel_mps2,
+    )
     filter_config.enable_static_tilt_update = env_flag(
         "INS_FUSION_ENABLE_STATIC_TILT_UPDATE",
         False,

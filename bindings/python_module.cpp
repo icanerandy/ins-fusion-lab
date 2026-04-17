@@ -16,6 +16,7 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
     using ins_fusion::core::GnssQualityLevel;
     using ins_fusion::core::ImuSample;
     using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::ForwardAccelPropagationDebug;
     using ins_fusion::core::MotionContextDebug;
     using ins_fusion::core::NominalState3D;
     using ins_fusion::core::PolicyDecisionDebug;
@@ -170,6 +171,16 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("nis", &TiltLevelingDebug::nis)
         .def_readwrite("gate", &TiltLevelingDebug::gate);
 
+    py::class_<ForwardAccelPropagationDebug>(module, "ForwardAccelPropagationDebug")
+        .def(py::init<>())
+        .def_readwrite("candidate", &ForwardAccelPropagationDebug::candidate)
+        .def_readwrite("applied", &ForwardAccelPropagationDebug::applied)
+        .def_readwrite("wheel_age_s", &ForwardAccelPropagationDebug::wheel_age_s)
+        .def_readwrite(
+            "forward_linear_accel_mps2",
+            &ForwardAccelPropagationDebug::forward_linear_accel_mps2
+        );
+
     py::class_<MotionContextDebug>(module, "MotionContextDebug")
         .def(py::init<>())
         .def_readwrite("gnss_outage_active", &MotionContextDebug::gnss_outage_active)
@@ -215,6 +226,10 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("imu_body_accel_mps2", &FilterDebugRecord::imu_body_accel_mps2)
         .def_readwrite("static_detection", &FilterDebugRecord::static_detection)
         .def_readwrite("tilt_leveling", &FilterDebugRecord::tilt_leveling)
+        .def_readwrite(
+            "forward_accel_propagation",
+            &FilterDebugRecord::forward_accel_propagation
+        )
         .def_readwrite("motion_context", &FilterDebugRecord::motion_context)
         .def_readwrite("policy_decision", &FilterDebugRecord::policy_decision)
         .def_readwrite("gnss_position", &FilterDebugRecord::gnss_position)
@@ -309,6 +324,22 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite(
             "vertical_velocity_decay_time_constant_s",
             &VehicleEskf3DConfig::vertical_velocity_decay_time_constant_s
+        )
+        .def_readwrite(
+            "enable_forward_accel_propagation",
+            &VehicleEskf3DConfig::enable_forward_accel_propagation
+        )
+        .def_readwrite(
+            "forward_accel_propagation_max_wheel_age_s",
+            &VehicleEskf3DConfig::forward_accel_propagation_max_wheel_age_s
+        )
+        .def_readwrite(
+            "forward_accel_propagation_min_speed_mps",
+            &VehicleEskf3DConfig::forward_accel_propagation_min_speed_mps
+        )
+        .def_readwrite(
+            "forward_accel_propagation_max_abs_accel_mps2",
+            &VehicleEskf3DConfig::forward_accel_propagation_max_abs_accel_mps2
         )
         .def_readwrite("initial_position_std_m", &VehicleEskf3DConfig::initial_position_std_m)
         .def_readwrite("initial_velocity_std_mps", &VehicleEskf3DConfig::initial_velocity_std_mps)

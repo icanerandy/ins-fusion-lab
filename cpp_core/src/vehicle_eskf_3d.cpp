@@ -295,6 +295,10 @@ Vector3d PredictedStaticSpecificForceBody(
     return -c_bn * GravityNed(gravity_mps2) + ToEigen(accel_bias_mps2);
 }
 
+Vector3d ForwardAxisInNav(const core::Quaternion& q_nb) {
+    return RotationMatrixFromQuaternion(q_nb).col(0);
+}
+
 Eigen::Matrix<double, 3, VehicleEskf3D::kErrorStateDim> GravitySpecificForceJacobian(
     const core::Quaternion& q_nb,
     const core::Vector3& accel_bias_mps2,
@@ -597,6 +601,7 @@ void VehicleEskf3D::Reset() {
     gnss_outage_active_ = false;
     gnss_outage_start_timestamp_ms_ = 0;
     last_effective_gnss_timestamp_ms_ = 0;
+    last_wheel_update_timestamp_ms_ = 0;
     last_nhc_attempt_timestamp_ms_ = 0;
     ResetGnssHealthyCourseReferenceState();
     ResetGnssReacquisitionCounters();
@@ -619,6 +624,7 @@ void VehicleEskf3D::Initialize(const core::NominalState3D& initial_state) {
     gnss_outage_active_ = false;
     gnss_outage_start_timestamp_ms_ = 0;
     last_effective_gnss_timestamp_ms_ = state_.timestamp_ms;
+    last_wheel_update_timestamp_ms_ = 0;
     last_nhc_attempt_timestamp_ms_ = 0;
     ResetGnssHealthyCourseReferenceState();
     ResetGnssReacquisitionCounters();
@@ -821,12 +827,36 @@ core::ReplayStepResult VehicleEskf3D::Predict(const core::ImuSample& imu_sample)
     // 当前这一步不直接做“全 IMU 加速度积分”，而是显式维护一份车体系速度缓存：
     // 1. 前向速度主要由轮速/GNSS 速度更新提供
     // 2. 侧向和竖向速度允许短时存在，但会按时间常数自然衰减
-    // 3. 每个 IMU tick 只负责更新 yaw，并把 body velocity 重新映射到导航系
+    // 3. 如果开启实验性的前向加速度传播，则允许在 wheel 更新之间，
+    //    用 accel x + 当前姿态重力补偿，短时推进 body forward speed
+    // 4. 每个 IMU tick 最终都把 body velocity 重新映射到导航系
     //
     // 这样做的工程意义是：
     // 1. 不再每次从导航系速度反推 body velocity，避免传播口径来回抖动
     // 2. NHC、轮速、GNSS 速度可以共享同一套 body velocity 内部表述
     // 3. 仍然避免了低成本加速度双积分带来的快速发散
+    // 4. 但在 wheel 间隔内又不至于完全丢掉前向加减速细节
+    if (config_.enable_forward_accel_propagation &&
+        config_.enable_full_3d_nominal_attitude &&
+        last_wheel_update_timestamp_ms_ > 0) {
+        const double wheel_age_s = std::max(
+            0.0,
+            static_cast<double>(imu_sample.timestamp_ms - last_wheel_update_timestamp_ms_) * 1e-3
+        );
+        const Vector3d body_linear_accel_mps2 = BodyLinearAccelerationMps2(imu_body_sample);
+        const double forward_linear_accel_mps2 = body_linear_accel_mps2.x();
+        result.debug.forward_accel_propagation.wheel_age_s = wheel_age_s;
+        result.debug.forward_accel_propagation.forward_linear_accel_mps2 =
+            forward_linear_accel_mps2;
+        if (wheel_age_s <= config_.forward_accel_propagation_max_wheel_age_s &&
+            std::abs(body_forward_speed_mps_) >= config_.forward_accel_propagation_min_speed_mps &&
+            std::abs(forward_linear_accel_mps2) <=
+                config_.forward_accel_propagation_max_abs_accel_mps2) {
+            result.debug.forward_accel_propagation.candidate = true;
+            body_forward_speed_mps_ += forward_linear_accel_mps2 * dt_s;
+            result.debug.forward_accel_propagation.applied = true;
+        }
+    }
     body_lateral_speed_mps_ *= lateral_decay;
     body_vertical_speed_mps_ *= vertical_decay;
     SyncNominalVelocityFromBody();
@@ -874,6 +904,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateWheelSpeed(const core::WheelSpeedSam
 
     if (!state_.initialized) {
         body_forward_speed_mps_ = wheel_sample.speed_mps * state_.odo_scale;
+        last_wheel_update_timestamp_ms_ = wheel_sample.timestamp_ms;
         result.state = state_;
         result.flags.wheel_applied = true;
         result.debug.wheel_speed.accepted = true;
@@ -1013,6 +1044,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateWheelSpeed(const core::WheelSpeedSam
         SkewSymmetricMatrix(last_body_angular_rate_radps_) * vehicle_ref_to_imu_lever_arm_m_;
     body_forward_speed_mps_ =
         wheel_sample.speed_mps * state_.odo_scale + lever_arm_correction.x();
+    last_wheel_update_timestamp_ms_ = wheel_sample.timestamp_ms;
     body_lateral_speed_mps_ = preserved_lateral_speed_mps;
     body_vertical_speed_mps_ = preserved_vertical_speed_mps;
     SyncNominalVelocityFromBody();
@@ -2455,6 +2487,18 @@ void VehicleEskf3D::PropagateCovariance(double dt_s) {
         F.block<3, 3>(kVelN, kThetaX) =
             -SkewSymmetricMatrix(ToEigen(state_.velocity_ned_mps)) * dt_s;
 
+        if (config_.enable_forward_accel_propagation) {
+            // 实验性的前向加速度传播只推进 body x 方向速度。
+            //
+            // 因此对 accel bias 的一阶误差传播，先保留最关键的一项：
+            // - b_ax 误差会沿当前车头方向投影到导航系速度
+            // - b_ay / b_az 先继续由 process velocity noise 吸收
+            //
+            // 这还不是完整的 3D INS F 矩阵，
+            // 但已经足够表达“前向 accel bias 会影响平面速度传播”这件事。
+            F.block<3, 1>(kVelN, kBiasAx) = -ForwardAxisInNav(state_.q_nb) * dt_s;
+        }
+
         if (config_.enable_xy_gyro_tilt_propagation) {
             // 完整 3D gyro 姿态传播时，三轴姿态误差都会和三轴 bias 耦合。
             F.block<3, 3>(kThetaX, kBiasGx) = -Matrix3d::Identity() * dt_s;
@@ -2654,6 +2698,16 @@ void VehicleEskf3D::UpdateGnssHealthyCourseReference(
     last_gnss_healthy_course_rad_ = course_rad;
     last_gnss_healthy_course_innovation_abs_rad_ = std::abs(course_innovation_rad);
     last_gnss_healthy_course_timestamp_ms_ = timestamp_ms;
+}
+
+Vector3d VehicleEskf3D::BodyLinearAccelerationMps2(
+    const core::ImuSample& imu_body_sample
+) const {
+    const Vector3d corrected_specific_force =
+        ToEigen(imu_body_sample.accel_mps2) - ToEigen(state_.accel_bias_mps2);
+    const Matrix3d c_bn = RotationMatrixFromQuaternion(state_.q_nb).transpose();
+    const Vector3d gravity_body = c_bn * GravityNed(config_.gravity_mps2);
+    return corrected_specific_force + gravity_body;
 }
 
 VehicleEskf3D::GnssOutageYawPrelockMode VehicleEskf3D::MarkGnssOutageStart(

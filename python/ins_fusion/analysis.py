@@ -737,6 +737,12 @@ def _step_to_row(
         "tilt_gyro_abs_radps": step.debug.tilt_leveling.gyro_abs_radps,
         "tilt_nis": step.debug.tilt_leveling.nis,
         "tilt_gate": step.debug.tilt_leveling.gate,
+        "forward_accel_candidate": step.debug.forward_accel_propagation.candidate,
+        "forward_accel_applied": step.debug.forward_accel_propagation.applied,
+        "forward_accel_wheel_age_s": step.debug.forward_accel_propagation.wheel_age_s,
+        "forward_linear_accel_mps2": (
+            step.debug.forward_accel_propagation.forward_linear_accel_mps2
+        ),
         "ctx_gnss_outage_active": step.debug.motion_context.gnss_outage_active,
         "ctx_static_candidate": step.debug.motion_context.static_candidate,
         "ctx_low_dynamic_tilt_candidate": step.debug.motion_context.low_dynamic_tilt_candidate,

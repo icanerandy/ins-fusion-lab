@@ -233,6 +233,32 @@ struct VehicleEskf3DConfig {
     // 所以也采用同量级的快速衰减。
     double vertical_velocity_decay_time_constant_s{0.5};
 
+    // 是否启用“前向加速度辅助速度传播”，默认 false。
+    //
+    // 这一版不是要把系统直接改成完整 strapdown INS，
+    // 而是做一个更克制的增强：
+    // - body forward speed 仍然主要由 wheel / GNSS 决定
+    // - 但在 wheel 更新之间，如果最近确实有可靠 wheel 参考，
+    //   就允许用 accel x + 当前姿态给出的重力补偿，短时间推进前向速度
+    //
+    // 大白话：
+    // - 轮速是主角
+    // - accel 只是帮我们把两次 wheel update 之间那段细节补平一点
+    bool enable_forward_accel_propagation{false};
+
+    // 允许前向加速度传播继续工作的最大 wheel 新鲜度，默认 0.30 s。
+    // 超过这个时间没收到新的 wheel update，就停止用 accel 往前推速度，
+    // 避免 accel bias 和重力补偿误差在长时间里慢慢积坏前向速度。
+    double forward_accel_propagation_max_wheel_age_s{0.30};
+
+    // 允许前向加速度传播工作的最低前向速度，默认 1.0 m/s。
+    // 车速太低时，accel x 的量化噪声和姿态误差更容易占主导，不值得继续积分。
+    double forward_accel_propagation_min_speed_mps{1.0};
+
+    // 允许前向加速度传播的最大绝对前向线加速度，默认 4.0 m/s^2。
+    // 超过这个量级时，先怀疑是姿态补偿误差、脏数据或极端工况，不直接用于传播。
+    double forward_accel_propagation_max_abs_accel_mps2{4.0};
+
     // 16 维误差状态初始标准差。
     // 这些值不是“真值”，而是滤波器对初始不确定度的主观建模。
 
@@ -1061,6 +1087,9 @@ private:
         double course_rad,
         double course_innovation_rad
     );
+    [[nodiscard]] Eigen::Vector3d BodyLinearAccelerationMps2(
+        const core::ImuSample& imu_body_sample
+    ) const;
     [[nodiscard]] double CurrentGnssOutageDurationS(std::int64_t timestamp_ms) const;
     [[nodiscard]] core::ImuSample TransformImuSampleToVehicleFrame(
         const core::ImuSample& imu_sample
@@ -1122,6 +1151,7 @@ private:
     std::int64_t last_gnss_healthy_course_timestamp_ms_{0};
     std::int64_t gnss_outage_start_timestamp_ms_{0};
     std::int64_t last_effective_gnss_timestamp_ms_{0};
+    std::int64_t last_wheel_update_timestamp_ms_{0};
     std::int64_t last_nhc_attempt_timestamp_ms_{0};
     std::int64_t last_body_motion_timestamp_ms_{0};
     double last_body_lateral_accel_mps2_{0.0};

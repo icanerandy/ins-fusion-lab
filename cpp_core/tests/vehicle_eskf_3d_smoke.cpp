@@ -479,6 +479,112 @@ void TestTiltLevelingRejectsHighForwardAcceleration() {
     );
 }
 
+void TestForwardAccelPropagationIntegratesForwardSpeedBetweenWheelUpdates() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_forward_accel_propagation = true;
+    config.forward_accel_propagation_max_wheel_age_s = 0.5;
+    config.forward_accel_propagation_min_speed_mps = 1.0;
+    config.forward_accel_propagation_max_abs_accel_mps2 = 3.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    filter.Initialize(state);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+    const auto wheel_result = filter.UpdateWheelSpeed(wheel);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1100;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{1.0, 0.0, -config.gravity_mps2};
+
+    const auto result = filter.Predict(imu);
+    Require(
+        result.debug.forward_accel_propagation.candidate,
+        "forward accel propagation should become a candidate with fresh wheel and valid accel"
+    );
+    Require(
+        result.debug.forward_accel_propagation.applied,
+        "forward accel propagation should be applied in this smoke test"
+    );
+    Require(
+        std::abs(
+            (result.debug.current_forward_speed_mps - wheel_result.debug.current_forward_speed_mps) -
+            0.1
+        ) < 0.05,
+        "forward accel propagation should add about 0.1 m/s over 0.1 s at 1 m/s^2"
+    );
+}
+
+void TestForwardAccelPropagationSkipsWhenWheelIsStale() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_forward_accel_propagation = true;
+    config.forward_accel_propagation_max_wheel_age_s = 0.2;
+    config.forward_accel_propagation_min_speed_mps = 1.0;
+    config.forward_accel_propagation_max_abs_accel_mps2 = 3.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    filter.Initialize(state);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+    const auto wheel_result = filter.UpdateWheelSpeed(wheel);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 2000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{1.0, 0.0, -config.gravity_mps2};
+
+    const auto result = filter.Predict(imu);
+    Require(
+        !result.debug.forward_accel_propagation.applied,
+        "forward accel propagation should not apply when wheel is stale"
+    );
+    Require(
+        std::abs(
+            result.debug.current_forward_speed_mps -
+            wheel_result.debug.current_forward_speed_mps
+        ) < 1e-6,
+        "forward speed should stay at the last wheel-updated value when forward accel propagation is blocked"
+    );
+}
+
 void TestGnssRecoveryWarmupSkipsEdgeFixes() {
     using ins_fusion::core::LocalGnssMeasurement;
     using ins_fusion::core::NominalState3D;
@@ -1889,6 +1995,8 @@ int main() {
         TestTiltLevelingKalmanUpdateReducesLowDynamicTiltError();
         TestTiltLevelingSkipsDuringGnssOutage();
         TestTiltLevelingRejectsHighForwardAcceleration();
+        TestForwardAccelPropagationIntegratesForwardSpeedBetweenWheelUpdates();
+        TestForwardAccelPropagationSkipsWhenWheelIsStale();
         TestGnssRecoveryWarmupSkipsEdgeFixes();
         TestGnssRecoverySoftStartHoldsVelocityAndCourse();
         TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis();
