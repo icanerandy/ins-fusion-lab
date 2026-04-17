@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import argparse
 import math
 import os
 import time
@@ -35,19 +36,74 @@ WHEEL_SPEED_LOG = Path("/Users/icaner/Downloads/log/J2E_carspeed.txt")
 IMU_LOG = Path("/Users/icaner/Downloads/log/J2E_engineGyroAccelInfo.txt")
 GNSS_JSON_LOG = Path("/Users/icaner/Downloads/log/J2E_gnssInfoJson.txt")
 
-OUTPUT_DIR = PROJECT_ROOT / "artifacts" / "replay_bundle_export"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-SUMMARY_PATH = OUTPUT_DIR / "summary.txt"
-FUSED_DEDUP_CSV_PATH = OUTPUT_DIR / "fused_replay_dedup.csv"
-FUSED_LATLON_CSV_PATH = OUTPUT_DIR / "fused_latlon.csv"
-FUSED_LATLON_TXT_PATH = OUTPUT_DIR / "fused_latlon.txt"
-TRAJECTORY_PLOT_PATH = OUTPUT_DIR / "trajectory_overview.png"
-HEADING_SPEED_PLOT_PATH = OUTPUT_DIR / "heading_speed_overview.png"
-INNOVATION_PLOT_PATH = OUTPUT_DIR / "innovation_overview.png"
-MODE_POLICY_PLOT_PATH = OUTPUT_DIR / "mode_policy_overview.png"
-
 EARTH_RADIUS_M = 6378137.0
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="导出当前稳定主线的一整套回放结果包"
+    )
+    parser.add_argument(
+        "--wheel-log",
+        type=Path,
+        default=WHEEL_SPEED_LOG,
+        help="wheel speed 日志路径",
+    )
+    parser.add_argument(
+        "--imu-log",
+        type=Path,
+        default=IMU_LOG,
+        help="IMU 日志路径",
+    )
+    parser.add_argument(
+        "--gnss-log",
+        type=Path,
+        default=GNSS_JSON_LOG,
+        help="GNSS JSON 日志路径",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="导出目录；默认输出到 artifacts/replay_bundle_export",
+    )
+    parser.add_argument(
+        "--output-tag",
+        type=str,
+        default="",
+        help="给导出目录附加 tag，例如 demo 会输出到 replay_bundle_export_demo",
+    )
+    parser.add_argument(
+        "--skip-plots",
+        action="store_true",
+        help="只导出 CSV 和摘要，不生成 PNG 图",
+    )
+    return parser.parse_args()
+
+
+def _resolve_output_dir(args: argparse.Namespace) -> Path:
+    if args.output_dir is not None:
+        output_dir = args.output_dir.expanduser().resolve()
+    else:
+        directory_name = "replay_bundle_export"
+        if args.output_tag.strip():
+            directory_name += f"_{args.output_tag.strip()}"
+        output_dir = PROJECT_ROOT / "artifacts" / directory_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir
+
+
+def _build_output_paths(output_dir: Path) -> dict[str, Path]:
+    return {
+        "summary": output_dir / "summary.txt",
+        "fused_dedup_csv": output_dir / "fused_replay_dedup.csv",
+        "fused_latlon_csv": output_dir / "fused_latlon.csv",
+        "fused_latlon_txt": output_dir / "fused_latlon.txt",
+        "trajectory_plot": output_dir / "trajectory_overview.png",
+        "heading_speed_plot": output_dir / "heading_speed_overview.png",
+        "innovation_plot": output_dir / "innovation_overview.png",
+        "mode_policy_plot": output_dir / "mode_policy_overview.png",
+    }
 
 
 def _find_reference_fix(dataset: cpp.ReplayDataset):
@@ -105,8 +161,8 @@ def _append_latlon_columns(
     return pd.concat([dataframe.copy(), lat_lon], axis=1)
 
 
-def _export_latlon_text(dataframe: pd.DataFrame) -> None:
-    with FUSED_LATLON_TXT_PATH.open("w", encoding="utf-8") as output_file:
+def _export_latlon_text(dataframe: pd.DataFrame, output_path: Path) -> None:
+    with output_path.open("w", encoding="utf-8") as output_file:
         for row in dataframe.itertuples(index=False):
             output_file.write(f"{row.lat_deg:.9f},{row.lon_deg:.9f}\n")
 
@@ -114,6 +170,7 @@ def _export_latlon_text(dataframe: pd.DataFrame) -> None:
 def _plot_trajectory_overview(
     fused_df: pd.DataFrame,
     dataset: cpp.ReplayDataset,
+    output_path: Path,
 ) -> None:
     _prepare_matplotlib_cache_dir()
     _configure_matplotlib_fonts()
@@ -169,11 +226,11 @@ def _plot_trajectory_overview(
     axis.grid(True, alpha=0.3)
     axis.axis("equal")
     axis.legend(loc="best")
-    figure.savefig(TRAJECTORY_PLOT_PATH, dpi=150)
+    figure.savefig(output_path, dpi=150)
     plt.close(figure)
 
 
-def _plot_heading_speed_overview(fused_df: pd.DataFrame) -> None:
+def _plot_heading_speed_overview(fused_df: pd.DataFrame, output_path: Path) -> None:
     _prepare_matplotlib_cache_dir()
     _configure_matplotlib_fonts()
     import matplotlib.pyplot as plt
@@ -235,11 +292,11 @@ def _plot_heading_speed_overview(fused_df: pd.DataFrame) -> None:
     axes[1].grid(True, alpha=0.3)
     axes[1].legend(loc="best")
 
-    figure.savefig(HEADING_SPEED_PLOT_PATH, dpi=150)
+    figure.savefig(output_path, dpi=150)
     plt.close(figure)
 
 
-def _plot_innovation_overview(fused_df: pd.DataFrame) -> None:
+def _plot_innovation_overview(fused_df: pd.DataFrame, output_path: Path) -> None:
     _prepare_matplotlib_cache_dir()
     _configure_matplotlib_fonts()
     import matplotlib.pyplot as plt
@@ -276,11 +333,11 @@ def _plot_innovation_overview(fused_df: pd.DataFrame) -> None:
     axes[1].grid(True, alpha=0.3)
     axes[1].legend(loc="best")
 
-    figure.savefig(INNOVATION_PLOT_PATH, dpi=150)
+    figure.savefig(output_path, dpi=150)
     plt.close(figure)
 
 
-def _plot_mode_policy_overview(fused_df: pd.DataFrame) -> None:
+def _plot_mode_policy_overview(fused_df: pd.DataFrame, output_path: Path) -> None:
     _prepare_matplotlib_cache_dir()
     _configure_matplotlib_fonts()
     import matplotlib.pyplot as plt
@@ -364,26 +421,30 @@ def _plot_mode_policy_overview(fused_df: pd.DataFrame) -> None:
     axes[1].grid(True, alpha=0.3)
     axes[1].legend(loc="best")
 
-    figure.savefig(MODE_POLICY_PLOT_PATH, dpi=150)
+    figure.savefig(output_path, dpi=150)
     plt.close(figure)
 
 
 def main() -> None:
+    args = _parse_args()
+    output_dir = _resolve_output_dir(args)
+    output_paths = _build_output_paths(output_dir)
+
     total_start = time.perf_counter()
     config = build_stable_replay_config(enable_progress_log=False)
     print(f"[config] {describe_replay_config(config)}", flush=True)
 
     print("[1/4] 加载原始数据集并确定经纬度参考点...", flush=True)
     dataset = cpp.load_replay_dataset(
-        str(WHEEL_SPEED_LOG),
-        str(IMU_LOG),
-        str(GNSS_JSON_LOG),
+        str(args.wheel_log),
+        str(args.imu_log),
+        str(args.gnss_log),
         True,
     )
     ref_fix = _find_reference_fix(dataset)
 
     print("[2/4] 回放当前稳定配置...", flush=True)
-    history = run_log_files(WHEEL_SPEED_LOG, IMU_LOG, GNSS_JSON_LOG, config)
+    history = run_log_files(args.wheel_log, args.imu_log, args.gnss_log, config)
 
     print("[3/4] 构建去重后的导出表...", flush=True)
     dedup_df = _build_dedup_dataframe(history)
@@ -394,7 +455,7 @@ def main() -> None:
     )
 
     print("[4/4] 导出文件与基础图...", flush=True)
-    dedup_df.to_csv(FUSED_DEDUP_CSV_PATH, index=False)
+    dedup_df.to_csv(output_paths["fused_dedup_csv"], index=False)
     dedup_df[
         [
             "timestamp_ms",
@@ -409,20 +470,22 @@ def main() -> None:
             "lateral_speed_mps",
             "vertical_speed_mps",
         ]
-    ].to_csv(FUSED_LATLON_CSV_PATH, index=False)
-    _export_latlon_text(dedup_df)
+    ].to_csv(output_paths["fused_latlon_csv"], index=False)
+    _export_latlon_text(dedup_df, output_paths["fused_latlon_txt"])
 
-    _plot_trajectory_overview(dedup_df, dataset)
-    _plot_heading_speed_overview(dedup_df)
-    _plot_innovation_overview(dedup_df)
-    _plot_mode_policy_overview(dedup_df)
+    if not args.skip_plots:
+        _plot_trajectory_overview(dedup_df, dataset, output_paths["trajectory_plot"])
+        _plot_heading_speed_overview(dedup_df, output_paths["heading_speed_plot"])
+        _plot_innovation_overview(dedup_df, output_paths["innovation_plot"])
+        _plot_mode_policy_overview(dedup_df, output_paths["mode_policy_plot"])
 
     summary_lines = [
         "=== 回放结果导出包摘要 ===",
         f"- config: {describe_replay_config(config)}",
-        f"- wheel_log: {WHEEL_SPEED_LOG}",
-        f"- imu_log: {IMU_LOG}",
-        f"- gnss_log: {GNSS_JSON_LOG}",
+        f"- wheel_log: {args.wheel_log}",
+        f"- imu_log: {args.imu_log}",
+        f"- gnss_log: {args.gnss_log}",
+        f"- output_dir: {output_dir}",
         f"- dedup_row_count: {len(dedup_df)}",
         f"- first_timestamp_ms: {int(dedup_df.iloc[0]['timestamp_ms']) if not dedup_df.empty else 0}",
         f"- last_timestamp_ms: {int(dedup_df.iloc[-1]['timestamp_ms']) if not dedup_df.empty else 0}",
@@ -435,19 +498,19 @@ def main() -> None:
         f"- nhc_apply_count: {int(dedup_df['nhc_applied'].sum())}",
         f"- static_apply_count: {int(dedup_df['static_zero_applied'].sum())}",
         f"- measurement_rejected_count: {int(dedup_df['measurement_rejected'].sum())}",
-        f"- output_csv: {FUSED_DEDUP_CSV_PATH}",
-        f"- output_latlon_csv: {FUSED_LATLON_CSV_PATH}",
-        f"- output_latlon_txt: {FUSED_LATLON_TXT_PATH}",
-        f"- trajectory_plot: {TRAJECTORY_PLOT_PATH}",
-        f"- heading_speed_plot: {HEADING_SPEED_PLOT_PATH}",
-        f"- innovation_plot: {INNOVATION_PLOT_PATH}",
-        f"- mode_policy_plot: {MODE_POLICY_PLOT_PATH}",
+        f"- output_csv: {output_paths['fused_dedup_csv']}",
+        f"- output_latlon_csv: {output_paths['fused_latlon_csv']}",
+        f"- output_latlon_txt: {output_paths['fused_latlon_txt']}",
+        f"- trajectory_plot: {output_paths['trajectory_plot'] if not args.skip_plots else 'skipped'}",
+        f"- heading_speed_plot: {output_paths['heading_speed_plot'] if not args.skip_plots else 'skipped'}",
+        f"- innovation_plot: {output_paths['innovation_plot'] if not args.skip_plots else 'skipped'}",
+        f"- mode_policy_plot: {output_paths['mode_policy_plot'] if not args.skip_plots else 'skipped'}",
         f"- total_elapsed_s: {time.perf_counter() - total_start:.1f}",
     ]
     summary_text = "\n".join(summary_lines) + "\n"
-    SUMMARY_PATH.write_text(summary_text, encoding="utf-8")
+    output_paths["summary"].write_text(summary_text, encoding="utf-8")
     print(summary_text, flush=True)
-    print(f"已保存摘要: {SUMMARY_PATH}", flush=True)
+    print(f"已保存摘要: {output_paths['summary']}", flush=True)
 
 
 if __name__ == "__main__":
