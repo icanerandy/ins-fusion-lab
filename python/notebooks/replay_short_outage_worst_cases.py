@@ -58,7 +58,7 @@ REFERENCE_AVERAGE_MAX_FIX_COUNT = 3
 
 FOCUS_HORIZONS_S = [5.0, 10.0]
 TOP_K_PER_HORIZON = 2
-WINDOW_PRE_S = 8.0
+WINDOW_PRE_S = 10.0
 WINDOW_POST_S = 5.0
 
 
@@ -239,6 +239,260 @@ def _plot_branch_case(
     plt.close(figure)
 
 
+def _plot_pre_outage_diagnostic(
+    window_df: pd.DataFrame,
+    *,
+    case_title: str,
+    outage_start_time_s: float,
+    reference_time_s: float,
+    output_path: Path,
+) -> None:
+    _prepare_matplotlib_cache_dir()
+    _configure_matplotlib_fonts()
+    import matplotlib.pyplot as plt
+
+    figure, axes = plt.subplots(4, 2, figsize=(18, 16), constrained_layout=True)
+    figure.suptitle(f"{case_title} | 起点前后诊断")
+
+    def _mark_time(ax):
+        ax.axvline(outage_start_time_s, color="#d62728", linestyle="--", alpha=0.8)
+        ax.axvline(reference_time_s, color="#9467bd", linestyle=":", alpha=0.8)
+
+    axes[0, 0].plot(window_df["p_e"], window_df["p_n"], color="#1f77b4", linewidth=1.2)
+    axes[0, 0].scatter(
+        window_df.iloc[0]["p_e"],
+        window_df.iloc[0]["p_n"],
+        c="#7f7f7f",
+        s=50,
+        label="window start",
+    )
+    start_rows = window_df[np.isclose(window_df["time_s"], outage_start_time_s, atol=0.03)]
+    if not start_rows.empty:
+        axes[0, 0].scatter(
+            start_rows.iloc[-1]["p_e"],
+            start_rows.iloc[-1]["p_n"],
+            c="#d62728",
+            s=70,
+            label="outage start",
+        )
+    ref_rows = window_df[np.isclose(window_df["time_s"], reference_time_s, atol=0.03)]
+    if not ref_rows.empty:
+        axes[0, 0].scatter(
+            ref_rows.iloc[-1]["p_e"],
+            ref_rows.iloc[-1]["p_n"],
+            c="#9467bd",
+            s=70,
+            label="reference time",
+        )
+    axes[0, 0].set_title("局部轨迹")
+    axes[0, 0].set_xlabel("East [m]")
+    axes[0, 0].set_ylabel("North [m]")
+    axes[0, 0].grid(True, alpha=0.3)
+    axes[0, 0].legend(loc="best")
+
+    yaw_axis = axes[0, 1]
+    yaw_axis.plot(
+        window_df["time_s"],
+        np.unwrap(window_df["yaw_rad"].to_numpy()),
+        label="fused yaw",
+        color="#1f77b4",
+    )
+    course_points = window_df[window_df["gnss_course_attempted"]]
+    if not course_points.empty:
+        yaw_axis.scatter(
+            course_points["time_s"],
+            np.unwrap(course_points["gnss_course_measured_rad"].to_numpy()),
+            s=18,
+            c="#2ca02c",
+            label="gnss course",
+        )
+    yaw_axis.set_title("航向与 GNSS 航迹角")
+    yaw_axis.set_xlabel("Time [s]")
+    yaw_axis.set_ylabel("Angle [rad]")
+    yaw_axis.grid(True, alpha=0.3)
+    _mark_time(yaw_axis)
+    yaw_axis.legend(loc="best")
+
+    speed_axis = axes[1, 0]
+    speed_axis.plot(
+        window_df["time_s"],
+        window_df["forward_speed_mps"],
+        label="fused forward",
+        color="#1f77b4",
+    )
+    speed_axis.plot(
+        window_df["time_s"],
+        window_df["ctx_wheel_speed_mps"],
+        label="wheel speed",
+        color="#ff7f0e",
+        alpha=0.9,
+    )
+    gnss_speed_attempted = window_df[window_df["gnss_vel_attempted"]]
+    if not gnss_speed_attempted.empty:
+        gnss_speed_norm = np.sqrt(
+            gnss_speed_attempted["gnss_vel_measured_n"] ** 2 +
+            gnss_speed_attempted["gnss_vel_measured_e"] ** 2
+        )
+        speed_axis.scatter(
+            gnss_speed_attempted["time_s"],
+            gnss_speed_norm,
+            s=18,
+            c="#2ca02c",
+            label="gnss speed",
+        )
+    speed_axis.set_title("前向速度对比")
+    speed_axis.set_xlabel("Time [s]")
+    speed_axis.set_ylabel("Speed [m/s]")
+    speed_axis.grid(True, alpha=0.3)
+    _mark_time(speed_axis)
+    speed_axis.legend(loc="best")
+
+    axes[1, 1].plot(
+        window_df["time_s"],
+        window_df["gnss_pos_innovation_norm"],
+        label="gnss pos innovation",
+    )
+    axes[1, 1].plot(
+        window_df["time_s"],
+        window_df["gnss_vel_innovation_norm"],
+        label="gnss vel innovation",
+    )
+    axes[1, 1].plot(
+        window_df["time_s"],
+        np.abs(window_df["gnss_course_innovation_rad"]),
+        label="|gnss course innovation|",
+    )
+    axes[1, 1].set_title("GNSS 创新")
+    axes[1, 1].set_xlabel("Time [s]")
+    axes[1, 1].grid(True, alpha=0.3)
+    _mark_time(axes[1, 1])
+    axes[1, 1].legend(loc="best")
+
+    axes[2, 0].plot(window_df["time_s"], window_df["gnss_pos_nis"], label="gnss pos NIS")
+    axes[2, 0].plot(window_df["time_s"], window_df["gnss_vel_nis"], label="gnss vel NIS")
+    axes[2, 0].plot(window_df["time_s"], window_df["gnss_course_nis"], label="gnss course NIS")
+    axes[2, 0].plot(window_df["time_s"], window_df["wheel_nis"], label="wheel NIS")
+    axes[2, 0].plot(window_df["time_s"], window_df["nhc_nis"], label="nhc NIS")
+    axes[2, 0].set_title("量测 NIS")
+    axes[2, 0].set_xlabel("Time [s]")
+    axes[2, 0].grid(True, alpha=0.3)
+    _mark_time(axes[2, 0])
+    axes[2, 0].legend(loc="best")
+
+    axes[2, 1].plot(
+        window_df["time_s"],
+        window_df["ctx_accel_abs_error_mps2"],
+        label="||a|-g|",
+    )
+    axes[2, 1].plot(
+        window_df["time_s"],
+        np.abs(window_df["ctx_longitudinal_accel_mps2"]),
+        label="|a_long|",
+    )
+    axes[2, 1].plot(
+        window_df["time_s"],
+        np.abs(window_df["ctx_lateral_accel_mps2"]),
+        label="|a_lat|",
+    )
+    axes[2, 1].plot(
+        window_df["time_s"],
+        window_df["ctx_gyro_abs_radps"],
+        label="|gyro|",
+    )
+    axes[2, 1].plot(
+        window_df["time_s"],
+        np.abs(window_df["ctx_yaw_rate_radps"]),
+        label="|yaw rate|",
+    )
+    axes[2, 1].set_title("工况量")
+    axes[2, 1].set_xlabel("Time [s]")
+    axes[2, 1].grid(True, alpha=0.3)
+    _mark_time(axes[2, 1])
+    axes[2, 1].legend(loc="best")
+
+    axes[3, 0].plot(
+        window_df["time_s"],
+        window_df["ctx_static_candidate"].astype(float),
+        label="ctx_static_candidate",
+    )
+    axes[3, 0].plot(
+        window_df["time_s"],
+        window_df["ctx_low_dynamic_tilt_candidate"].astype(float),
+        label="ctx_low_dynamic_tilt_candidate",
+    )
+    axes[3, 0].plot(
+        window_df["time_s"],
+        window_df["ctx_high_dynamic_turn"].astype(float),
+        label="ctx_high_dynamic_turn",
+    )
+    axes[3, 0].plot(
+        window_df["time_s"],
+        window_df["ctx_gnss_outage_active"].astype(float),
+        label="ctx_gnss_outage_active",
+    )
+    axes[3, 0].plot(
+        window_df["time_s"],
+        window_df["ctx_nhc_outage_initial_hold_active"].astype(float),
+        label="ctx_nhc_outage_hold",
+    )
+    axes[3, 0].set_title("工况上下文")
+    axes[3, 0].set_xlabel("Time [s]")
+    axes[3, 0].set_ylim(-0.1, 1.2)
+    axes[3, 0].grid(True, alpha=0.3)
+    _mark_time(axes[3, 0])
+    axes[3, 0].legend(loc="best")
+
+    axes[3, 1].plot(
+        window_df["time_s"],
+        window_df["policy_allow_nhc"].astype(float),
+        label="policy_allow_nhc",
+    )
+    axes[3, 1].plot(
+        window_df["time_s"],
+        window_df["policy_allow_tilt_leveling"].astype(float),
+        label="policy_allow_tilt_leveling",
+    )
+    axes[3, 1].plot(
+        window_df["time_s"],
+        window_df["gnss_position_applied"].astype(float),
+        label="gnss_position_applied",
+    )
+    axes[3, 1].plot(
+        window_df["time_s"],
+        window_df["gnss_velocity_applied"].astype(float),
+        label="gnss_velocity_applied",
+    )
+    axes[3, 1].plot(
+        window_df["time_s"],
+        window_df["gnss_course_applied"].astype(float),
+        label="gnss_course_applied",
+    )
+    axes[3, 1].plot(
+        window_df["time_s"],
+        window_df["nhc_applied"].astype(float),
+        label="nhc_applied",
+    )
+    axes[3, 1].plot(
+        window_df["time_s"],
+        window_df["tilt_applied"].astype(float),
+        label="tilt_applied",
+    )
+    axes[3, 1].plot(
+        window_df["time_s"],
+        window_df["measurement_rejected"].astype(float),
+        label="measurement_rejected",
+    )
+    axes[3, 1].set_title("策略放行与实际更新")
+    axes[3, 1].set_xlabel("Time [s]")
+    axes[3, 1].set_ylim(-0.1, 1.2)
+    axes[3, 1].grid(True, alpha=0.3)
+    _mark_time(axes[3, 1])
+    axes[3, 1].legend(loc="best")
+
+    figure.savefig(output_path, dpi=150)
+    plt.close(figure)
+
+
 def _build_key_events_csv(window_df: pd.DataFrame) -> pd.DataFrame:
     key_mask = (
         window_df["measurement_rejected"] |
@@ -277,6 +531,15 @@ def _build_key_events_csv(window_df: pd.DataFrame) -> pd.DataFrame:
         "nhc_accepted",
         "nhc_nis",
         "static_detected",
+        "ctx_gnss_outage_active",
+        "ctx_static_candidate",
+        "ctx_low_dynamic_tilt_candidate",
+        "ctx_high_dynamic_turn",
+        "ctx_nhc_outage_initial_hold_active",
+        "policy_allow_nhc",
+        "policy_allow_tilt_leveling",
+        "policy_nhc_lateral_noise_scale",
+        "policy_nhc_vertical_noise_scale",
         "measurement_rejected",
     ]
     return window_df.loc[key_mask, key_columns].copy()
@@ -288,6 +551,7 @@ def _format_case_summary(
     start_fix,
     branch_df: pd.DataFrame,
     outage_window_df: pd.DataFrame,
+    pre_outage_window_df: pd.DataFrame,
     window_start_s: float,
     window_end_s: float,
 ) -> str:
@@ -311,6 +575,7 @@ def _format_case_summary(
         f"- reference_fix_count: {int(case['reference_fix_count'])}",
         f"- window_time_range_s: [{window_start_s:.3f}, {window_end_s:.3f}]",
         f"- outage_window_rows: {len(outage_window_df)}",
+        f"- pre_outage_window_rows: {len(pre_outage_window_df)}",
         f"- gnss_pos_attempted_in_window: {int(outage_window_df['gnss_pos_attempted'].sum())}",
         f"- gnss_pos_accepted_in_window: {int(outage_window_df['gnss_pos_accepted'].sum())}",
         f"- gnss_pos_rejected_in_window: {int((outage_window_df['gnss_pos_attempted'] & (~outage_window_df['gnss_pos_accepted'])).sum())}",
@@ -328,8 +593,29 @@ def _format_case_summary(
         f"- max_gnss_course_nis_in_window: {float(outage_window_df['gnss_course_nis'].max()):.3f}",
         f"- max_wheel_nis_in_window: {float(outage_window_df['wheel_nis'].max()):.3f}",
         f"- max_nhc_nis_in_window: {float(outage_window_df['nhc_nis'].max()):.3f}",
+        f"- pre_max_gnss_pos_nis: {float(pre_outage_window_df['gnss_pos_nis'].max()):.3f}",
+        f"- pre_max_gnss_vel_nis: {float(pre_outage_window_df['gnss_vel_nis'].max()):.3f}",
+        f"- pre_max_gnss_course_nis: {float(pre_outage_window_df['gnss_course_nis'].max()):.3f}",
+        f"- pre_max_wheel_nis: {float(pre_outage_window_df['wheel_nis'].max()):.3f}",
+        f"- pre_max_nhc_nis: {float(pre_outage_window_df['nhc_nis'].max()):.3f}",
+        f"- pre_max_abs_lateral_speed_mps: {float(pre_outage_window_df['lateral_speed_mps'].abs().max()):.3f}",
+        f"- pre_max_abs_vertical_speed_mps: {float(pre_outage_window_df['vertical_speed_mps'].abs().max()):.3f}",
+        f"- pre_ctx_high_dynamic_turn_count: {int(pre_outage_window_df['ctx_high_dynamic_turn'].sum())}",
+        f"- pre_policy_allow_nhc_count: {int(pre_outage_window_df['policy_allow_nhc'].sum())}",
+        f"- pre_policy_allow_tilt_leveling_count: {int(pre_outage_window_df['policy_allow_tilt_leveling'].sum())}",
         f"- branch_end_position_ne_m: ({float(pred_end['p_n']):.3f}, {float(pred_end['p_e']):.3f})",
     ]
+
+    pre_course_rows = pre_outage_window_df[pre_outage_window_df["gnss_course_attempted"]]
+    if not pre_course_rows.empty:
+        lines.append(
+            "- pre_mean_abs_course_innovation_deg: "
+            f"{float(np.degrees(pre_course_rows['gnss_course_innovation_rad'].abs().mean())):.3f}"
+        )
+        lines.append(
+            "- pre_max_abs_course_innovation_deg: "
+            f"{float(np.degrees(pre_course_rows['gnss_course_innovation_rad'].abs().max())):.3f}"
+        )
 
     if ref_row is not None:
         lines.extend(
@@ -432,6 +718,10 @@ def main() -> None:
             (window_df["time_s"] >= start_time_s) &
             (window_df["time_s"] <= reference_time_s)
         ].copy()
+        pre_outage_window_df = window_df[
+            (window_df["time_s"] >= window_start_s) &
+            (window_df["time_s"] <= start_time_s)
+        ].copy()
 
         case_prefix = f"h{int(round(horizon_s)):02d}_rank{rank:02d}"
         case_dir = OUTPUT_DIR / case_prefix
@@ -467,6 +757,15 @@ def main() -> None:
 
         plt.close(window_plot)
 
+        diagnostic_plot_path = case_dir / f"{case_prefix}_diagnostic.png"
+        _plot_pre_outage_diagnostic(
+            window_df,
+            case_title=case_title,
+            outage_start_time_s=start_time_s,
+            reference_time_s=reference_time_s,
+            output_path=diagnostic_plot_path,
+        )
+
         key_events_df = _build_key_events_csv(window_df)
         key_events_path = case_dir / f"{case_prefix}_key_events.csv"
         key_events_df.to_csv(key_events_path, index=False)
@@ -482,6 +781,7 @@ def main() -> None:
             start_fix=start_fix,
             branch_df=branch_df,
             outage_window_df=outage_window_df,
+            pre_outage_window_df=pre_outage_window_df,
             window_start_s=window_start_s,
             window_end_s=window_end_s,
         )
@@ -502,12 +802,15 @@ def main() -> None:
                 "summary_path": str(summary_path),
                 "branch_plot_path": str(branch_plot_path),
                 "window_plot_path": str(window_plot_path),
+                "diagnostic_plot_path": str(diagnostic_plot_path),
             }
         )
 
         print(
             f"[case] {case_prefix}: drift={float(case['drift_m']):.2f} m, "
-            f"branch_plot={branch_plot_path.name}, window_plot={window_plot_path.name}",
+            f"branch_plot={branch_plot_path.name}, "
+            f"window_plot={window_plot_path.name}, "
+            f"diagnostic_plot={diagnostic_plot_path.name}",
             flush=True,
         )
 
