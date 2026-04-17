@@ -1,5 +1,6 @@
 #include "ins_fusion/app/realtime_fusion.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace ins_fusion::app {
@@ -156,6 +157,10 @@ void RealtimeFusion::Reset() {
     latest_wheel_sample_ = {};
     has_latest_wheel_sample_ = false;
     last_output_ = {};
+    last_motion_context_ = {};
+    has_last_motion_context_ = false;
+    yaw_mount_residual_estimate_rad_ = 0.0;
+    yaw_mount_residual_consecutive_hits_ = 0;
 }
 
 core::FusionOutput RealtimeFusion::ProcessImu(const core::ImuSample& imu_sample) {
@@ -173,6 +178,8 @@ core::FusionOutput RealtimeFusion::ProcessImu(const core::ImuSample& imu_sample)
         );
     }
     last_output_ = BuildOutput(core::FusionInputKind::kImu, merged);
+    last_motion_context_ = last_output_.debug.motion_context;
+    has_last_motion_context_ = true;
     return last_output_;
 }
 
@@ -204,6 +211,65 @@ core::FusionOutput RealtimeFusion::ProcessGnss(const core::LocalGnssMeasurement&
         result.note = "gnss-position update disabled in realtime config";
     }
     last_output_ = BuildOutput(core::FusionInputKind::kGnssPosition, result);
+
+    bool residual_candidate = false;
+    if (config_.enable_yaw_mount_residual_estimator &&
+        result.debug.gnss_course.accepted &&
+        gnss.has_velocity &&
+        has_last_motion_context_ &&
+        std::abs(result.debug.gnss_course.innovation) <=
+            config_.yaw_mount_residual_estimator_max_abs_course_innovation_rad) {
+        const double gnss_speed_mps =
+            std::hypot(gnss.velocity_ned_mps.x, gnss.velocity_ned_mps.y);
+        const double wheel_speed_mps =
+            has_latest_wheel_sample_ ? latest_wheel_sample_.speed_mps : 0.0;
+        const bool speed_ok =
+            gnss_speed_mps >= config_.yaw_mount_residual_estimator_min_speed_mps &&
+            (!has_latest_wheel_sample_ ||
+             std::abs(wheel_speed_mps - gnss_speed_mps) <=
+                 config_.yaw_mount_residual_estimator_max_speed_diff_mps);
+        const bool motion_ok =
+            std::abs(last_motion_context_.yaw_rate_radps) <=
+                config_.yaw_mount_residual_estimator_max_abs_yaw_rate_radps &&
+            std::abs(last_motion_context_.lateral_accel_mps2) <=
+                config_.yaw_mount_residual_estimator_max_abs_lateral_accel_mps2;
+
+        residual_candidate = speed_ok && motion_ok;
+        if (residual_candidate) {
+            ++yaw_mount_residual_consecutive_hits_;
+            const double alpha = std::clamp(
+                config_.yaw_mount_residual_estimator_alpha,
+                0.0,
+                1.0
+            );
+            yaw_mount_residual_estimate_rad_ =
+                std::clamp(
+                    (1.0 - alpha) * yaw_mount_residual_estimate_rad_ +
+                    alpha * result.debug.gnss_course.innovation,
+                    -config_.yaw_mount_residual_estimator_max_abs_estimate_rad,
+                    config_.yaw_mount_residual_estimator_max_abs_estimate_rad
+                );
+            if (!last_output_.note.empty()) {
+                last_output_.note += " | ";
+            }
+            last_output_.note +=
+                "update yaw mount residual estimate to " +
+                std::to_string(yaw_mount_residual_estimate_rad_);
+        } else {
+            yaw_mount_residual_consecutive_hits_ = 0;
+        }
+    } else if (config_.enable_yaw_mount_residual_estimator) {
+        yaw_mount_residual_consecutive_hits_ = 0;
+    }
+
+    last_output_.mode.yaw_mount_residual_candidate = residual_candidate;
+    last_output_.mode.yaw_mount_residual_consecutive_hits =
+        yaw_mount_residual_consecutive_hits_;
+    last_output_.mode.yaw_mount_residual_valid =
+        yaw_mount_residual_consecutive_hits_ >=
+        config_.yaw_mount_residual_estimator_min_consecutive_hits;
+    last_output_.mode.yaw_mount_residual_estimate_rad =
+        yaw_mount_residual_estimate_rad_;
     return last_output_;
 }
 
@@ -256,6 +322,11 @@ core::FusionOutput RealtimeFusion::BuildOutput(
         step_result.debug.motion_context.nhc_outage_initial_hold_active;
     output.mode.allow_nhc = step_result.debug.policy_decision.allow_nhc;
     output.mode.allow_tilt_leveling = step_result.debug.policy_decision.allow_tilt_leveling;
+    output.mode.yaw_mount_residual_consecutive_hits = yaw_mount_residual_consecutive_hits_;
+    output.mode.yaw_mount_residual_valid =
+        yaw_mount_residual_consecutive_hits_ >=
+        config_.yaw_mount_residual_estimator_min_consecutive_hits;
+    output.mode.yaw_mount_residual_estimate_rad = yaw_mount_residual_estimate_rad_;
     return output;
 }
 

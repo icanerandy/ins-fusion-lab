@@ -294,7 +294,23 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             &FusionModeStatus::nhc_outage_initial_hold_active
         )
         .def_readwrite("allow_nhc", &FusionModeStatus::allow_nhc)
-        .def_readwrite("allow_tilt_leveling", &FusionModeStatus::allow_tilt_leveling);
+        .def_readwrite("allow_tilt_leveling", &FusionModeStatus::allow_tilt_leveling)
+        .def_readwrite(
+            "yaw_mount_residual_candidate",
+            &FusionModeStatus::yaw_mount_residual_candidate
+        )
+        .def_readwrite(
+            "yaw_mount_residual_valid",
+            &FusionModeStatus::yaw_mount_residual_valid
+        )
+        .def_readwrite(
+            "yaw_mount_residual_consecutive_hits",
+            &FusionModeStatus::yaw_mount_residual_consecutive_hits
+        )
+        .def_readwrite(
+            "yaw_mount_residual_estimate_rad",
+            &FusionModeStatus::yaw_mount_residual_estimate_rad
+        );
 
     py::class_<FusionOutput>(module, "FusionOutput")
         .def(py::init<>())
@@ -318,7 +334,43 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("enable_gnss_position_update", &RealtimeFusionConfig::enable_gnss_position_update)
         .def_readwrite("enable_wheel_speed_update", &RealtimeFusionConfig::enable_wheel_speed_update)
         .def_readwrite("enable_nhc", &RealtimeFusionConfig::enable_nhc)
-        .def_readwrite("enable_static_constraint", &RealtimeFusionConfig::enable_static_constraint);
+        .def_readwrite("enable_static_constraint", &RealtimeFusionConfig::enable_static_constraint)
+        .def_readwrite(
+            "enable_yaw_mount_residual_estimator",
+            &RealtimeFusionConfig::enable_yaw_mount_residual_estimator
+        )
+        .def_readwrite(
+            "yaw_mount_residual_estimator_min_speed_mps",
+            &RealtimeFusionConfig::yaw_mount_residual_estimator_min_speed_mps
+        )
+        .def_readwrite(
+            "yaw_mount_residual_estimator_max_abs_yaw_rate_radps",
+            &RealtimeFusionConfig::yaw_mount_residual_estimator_max_abs_yaw_rate_radps
+        )
+        .def_readwrite(
+            "yaw_mount_residual_estimator_max_abs_lateral_accel_mps2",
+            &RealtimeFusionConfig::yaw_mount_residual_estimator_max_abs_lateral_accel_mps2
+        )
+        .def_readwrite(
+            "yaw_mount_residual_estimator_max_abs_course_innovation_rad",
+            &RealtimeFusionConfig::yaw_mount_residual_estimator_max_abs_course_innovation_rad
+        )
+        .def_readwrite(
+            "yaw_mount_residual_estimator_max_speed_diff_mps",
+            &RealtimeFusionConfig::yaw_mount_residual_estimator_max_speed_diff_mps
+        )
+        .def_readwrite(
+            "yaw_mount_residual_estimator_alpha",
+            &RealtimeFusionConfig::yaw_mount_residual_estimator_alpha
+        )
+        .def_readwrite(
+            "yaw_mount_residual_estimator_min_consecutive_hits",
+            &RealtimeFusionConfig::yaw_mount_residual_estimator_min_consecutive_hits
+        )
+        .def_readwrite(
+            "yaw_mount_residual_estimator_max_abs_estimate_rad",
+            &RealtimeFusionConfig::yaw_mount_residual_estimator_max_abs_estimate_rad
+        );
 
     py::class_<VehicleEskf3DConfig>(module, "VehicleEskf3DConfig")
         .def(py::init<>())

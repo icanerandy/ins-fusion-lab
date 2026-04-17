@@ -663,6 +663,79 @@ void TestRealtimeFusionHappyPathProducesUnifiedOutput() {
     );
 }
 
+void TestRealtimeFusionYawMountResidualEstimatorUpdates() {
+    using ins_fusion::app::RealtimeFusion;
+    using ins_fusion::app::RealtimeFusionConfig;
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+
+    RealtimeFusionConfig config{};
+    config.enable_nhc = true;
+    config.enable_static_constraint = true;
+    config.filter.enable_full_3d_nominal_attitude = true;
+    config.filter.enable_tilt_leveling = false;
+    config.filter.enable_static_tilt_update = false;
+    config.enable_yaw_mount_residual_estimator = true;
+    config.yaw_mount_residual_estimator_min_speed_mps = 5.0;
+    config.yaw_mount_residual_estimator_max_abs_yaw_rate_radps = 0.10;
+    config.yaw_mount_residual_estimator_max_abs_lateral_accel_mps2 = 1.0;
+    config.yaw_mount_residual_estimator_max_abs_course_innovation_rad = 10.0 * kPi / 180.0;
+    config.yaw_mount_residual_estimator_max_speed_diff_mps = 1.0;
+    config.yaw_mount_residual_estimator_alpha = 1.0;
+    config.yaw_mount_residual_estimator_min_consecutive_hits = 1;
+    config.yaw_mount_residual_estimator_max_abs_estimate_rad = 10.0 * kPi / 180.0;
+
+    RealtimeFusion fusion{config};
+
+    LocalGnssMeasurement init_fix{};
+    init_fix.timestamp_ms = 1000;
+    init_fix.useful = true;
+    init_fix.has_position = true;
+    init_fix.has_velocity = true;
+    init_fix.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    init_fix.velocity_ned_mps = Vector3{10.0, 0.0, 0.0};
+    init_fix.hdop = 1.0;
+    init_fix.satellites_used = 12;
+    fusion.ProcessGnss(init_fix);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1020;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+    fusion.ProcessWheelSpeed(wheel);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 2000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.10};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -config.filter.gravity_mps2};
+    fusion.ProcessImu(imu);
+
+    LocalGnssMeasurement second_fix = init_fix;
+    second_fix.timestamp_ms = 2200;
+    second_fix.position_ned_m = Vector3{12.0, 0.0, 0.0};
+    const auto gnss_output = fusion.ProcessGnss(second_fix);
+
+    Require(
+        gnss_output.debug.gnss_course.accepted,
+        "yaw residual estimator smoke test requires accepted GNSS course update"
+    );
+    Require(
+        gnss_output.mode.yaw_mount_residual_candidate,
+        "realtime fusion yaw mount residual estimator should mark candidate when gate passes"
+    );
+    Require(
+        gnss_output.mode.yaw_mount_residual_valid,
+        "realtime fusion yaw mount residual estimator should become valid after configured hit count"
+    );
+    Require(
+        std::abs(gnss_output.mode.yaw_mount_residual_estimate_rad) > 1e-4,
+        "realtime fusion yaw mount residual estimator should output a non-zero estimate"
+    );
+}
+
 void TestGnssRecoveryWarmupSkipsEdgeFixes() {
     using ins_fusion::core::LocalGnssMeasurement;
     using ins_fusion::core::NominalState3D;
@@ -2076,6 +2149,7 @@ int main() {
         TestForwardAccelPropagationIntegratesForwardSpeedBetweenWheelUpdates();
         TestForwardAccelPropagationSkipsWhenWheelIsStale();
         TestRealtimeFusionHappyPathProducesUnifiedOutput();
+        TestRealtimeFusionYawMountResidualEstimatorUpdates();
         TestGnssRecoveryWarmupSkipsEdgeFixes();
         TestGnssRecoverySoftStartHoldsVelocityAndCourse();
         TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis();

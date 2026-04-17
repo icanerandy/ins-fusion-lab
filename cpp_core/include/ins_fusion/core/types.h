@@ -255,6 +255,10 @@ struct FusionModeStatus {
     bool nhc_outage_initial_hold_active{false};
     bool allow_nhc{false};
     bool allow_tilt_leveling{false};
+    bool yaw_mount_residual_candidate{false};
+    bool yaw_mount_residual_valid{false};
+    int yaw_mount_residual_consecutive_hits{0};
+    double yaw_mount_residual_estimate_rad{0.0};
 };
 
 struct FusionOutput {
