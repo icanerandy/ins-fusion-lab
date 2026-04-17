@@ -108,6 +108,7 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("velocity_ned_mps", &NominalState3D::velocity_ned_mps)
         .def_readwrite("q_nb", &NominalState3D::q_nb)
         .def_readwrite("gyro_bias_radps", &NominalState3D::gyro_bias_radps)
+        .def_readwrite("accel_bias_mps2", &NominalState3D::accel_bias_mps2)
         .def_property(
             "gyro_bias_z_radps",
             [](const NominalState3D& state) {
@@ -163,7 +164,9 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("candidate", &TiltLevelingDebug::candidate)
         .def_readwrite("applied", &TiltLevelingDebug::applied)
         .def_readwrite("accel_abs_error_mps2", &TiltLevelingDebug::accel_abs_error_mps2)
-        .def_readwrite("gyro_abs_radps", &TiltLevelingDebug::gyro_abs_radps);
+        .def_readwrite("gyro_abs_radps", &TiltLevelingDebug::gyro_abs_radps)
+        .def_readwrite("nis", &TiltLevelingDebug::nis)
+        .def_readwrite("gate", &TiltLevelingDebug::gate);
 
     py::class_<FilterDebugRecord>(module, "FilterDebugRecord")
         .def(py::init<>())
@@ -248,6 +251,8 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             "tilt_leveling_time_constant_s",
             &VehicleEskf3DConfig::tilt_leveling_time_constant_s
         )
+        .def_readwrite("tilt_leveling_std_rad", &VehicleEskf3DConfig::tilt_leveling_std_rad)
+        .def_readwrite("tilt_leveling_nis_gate", &VehicleEskf3DConfig::tilt_leveling_nis_gate)
         .def_readwrite(
             "lateral_velocity_decay_time_constant_s",
             &VehicleEskf3DConfig::lateral_velocity_decay_time_constant_s
@@ -260,11 +265,13 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("initial_velocity_std_mps", &VehicleEskf3DConfig::initial_velocity_std_mps)
         .def_readwrite("initial_attitude_std_rad", &VehicleEskf3DConfig::initial_attitude_std_rad)
         .def_readwrite("initial_bgz_std_radps", &VehicleEskf3DConfig::initial_bgz_std_radps)
+        .def_readwrite("initial_ba_std_mps2", &VehicleEskf3DConfig::initial_ba_std_mps2)
         .def_readwrite("initial_odo_scale_std", &VehicleEskf3DConfig::initial_odo_scale_std)
         .def_readwrite("process_position_std_m", &VehicleEskf3DConfig::process_position_std_m)
         .def_readwrite("process_velocity_std_mps", &VehicleEskf3DConfig::process_velocity_std_mps)
         .def_readwrite("process_attitude_std_rad", &VehicleEskf3DConfig::process_attitude_std_rad)
         .def_readwrite("process_bgz_std_radps", &VehicleEskf3DConfig::process_bgz_std_radps)
+        .def_readwrite("process_ba_std_mps2", &VehicleEskf3DConfig::process_ba_std_mps2)
         .def_readwrite("process_odo_scale_std", &VehicleEskf3DConfig::process_odo_scale_std)
         .def_readwrite("gnss_position_std_m", &VehicleEskf3DConfig::gnss_position_std_m)
         .def_readwrite("gnss_velocity_std_mps", &VehicleEskf3DConfig::gnss_velocity_std_mps)

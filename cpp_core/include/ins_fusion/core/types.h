@@ -8,7 +8,7 @@
 
 namespace ins_fusion::core {
 
-inline constexpr std::size_t kVehicleEskfErrorStateDim = 13;
+inline constexpr std::size_t kVehicleEskfErrorStateDim = 16;
 
 struct Vector3 {
     double x{0.0};
@@ -80,11 +80,12 @@ struct NominalState3D {
     Vector3 velocity_ned_mps{};
     Quaternion q_nb{};
     Vector3 gyro_bias_radps{};
+    Vector3 accel_bias_mps2{};
     double odo_scale{1.0};
     bool initialized{false};
 };
 
-struct ErrorState13 {
+struct ErrorStateSnapshot {
     std::array<double, kVehicleEskfErrorStateDim> dx{};
     std::array<double, kVehicleEskfErrorStateDim * kVehicleEskfErrorStateDim> covariance{};
 };
@@ -138,6 +139,8 @@ struct TiltLevelingDebug {
     bool applied{false};
     double accel_abs_error_mps2{0.0};
     double gyro_abs_radps{0.0};
+    double nis{0.0};
+    double gate{0.0};
 };
 
 struct FilterDebugRecord {

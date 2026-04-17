@@ -168,6 +168,7 @@ def clone_state(source: cpp.NominalState3D) -> cpp.NominalState3D:
     target.velocity_ned_mps = clone_vector3(source.velocity_ned_mps)
     target.q_nb = clone_quaternion(source.q_nb)
     target.gyro_bias_radps = clone_vector3(source.gyro_bias_radps)
+    target.accel_bias_mps2 = clone_vector3(source.accel_bias_mps2)
     target.odo_scale = source.odo_scale
     target.initialized = source.initialized
     return target

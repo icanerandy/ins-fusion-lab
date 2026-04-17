@@ -162,12 +162,35 @@ struct VehicleEskf3DConfig {
     // 尽量避开转弯、并线、隧道口等动态更复杂的时段。
     double tilt_leveling_gyro_abs_threshold_radps{0.05};
 
-    // 低频调平时间常数，默认 5 s。
-    // 数值越小，roll/pitch 越快被拉向重力方向；
-    // 数值越大，越接近纯陀螺传播。
-    // 在当前日志上，把时间常数从 3 s 放慢到 5 s 后，
-    // 可以减少“偶然通过门控的错误 tilt 观测”对姿态的瞬时拉拽。
+    // 低动态重力量测的等效时间常数，默认 5 s。
+    //
+    // 旧版本这里直接控制 BlendTiltFromAccel 的 alpha；
+    // 现在升级成正式 Kalman 更新后，仍然保留这个参数，
+    // 但语义改成：
+    // “把每一帧低动态 gravity 量测的信息量摊薄到多长时间内逐步释放”。
+    //
+    // 大白话：
+    // - 不是一帧 accel 看起来像重力，就立刻猛修姿态
+    // - 而是把它当成一个慢慢生效的弱量测
+    // - 时间常数越大，每一帧的 gravity update 越轻
+    //
+    // 这样更接近我们想要的工程行为：
+    // - 路上轻轻扶正
+    // - 但别让单帧低动态误判把 tilt 硬拽过去
     double tilt_leveling_time_constant_s{5.0};
+
+    // 低动态 gravity update 的基础角度标准差，默认 4 deg。
+    //
+    // 这里有意比静止重力量测更松：
+    // 1. 低动态不等于真静止
+    // 2. accel 里更容易夹着真实车辆加速度
+    // 3. 因此它只能当“弱扶正参考”，不能和 static gravity update 同权重
+    double tilt_leveling_std_rad{4.0 * 3.14159265358979323846 / 180.0};
+
+    // 低动态 gravity update 的 NIS 门限，默认 16。
+    // 含义和其它单次量测门控一致：
+    // - 量测和当前状态冲突太大时，宁可拒绝，也不让它硬改姿态
+    double tilt_leveling_nis_gate{16.0};
 
     // 车体系侧向速度衰减时间常数，默认 0.5 s。
     // 这是当前“更细致 nominal 传播”里的一个关键工程折中：
@@ -181,7 +204,7 @@ struct VehicleEskf3DConfig {
     // 所以也采用同量级的快速衰减。
     double vertical_velocity_decay_time_constant_s{0.5};
 
-    // 13 维误差状态初始标准差。
+    // 16 维误差状态初始标准差。
     // 这些值不是“真值”，而是滤波器对初始不确定度的主观建模。
 
     // 初始位置标准差 10 m：
@@ -201,6 +224,17 @@ struct VehicleEskf3DConfig {
     // 当前实现会把这个标准差同时用于 x/y/z 三轴 gyro bias。
     // 对低成本 MEMS 属于偏保守设置，目的是承认“姿态传播的慢变误差源一开始并不确定”。
     double initial_bgz_std_radps{0.03};
+
+    // 初始加速度计 bias 标准差 0.20 m/s^2：
+    // 这一版新增 accel bias 后，需要明确承认：
+    // 1. 低成本 MEMS 的 accel 零偏并不小
+    // 2. 我们后续会用 accel 去辅助 tilt
+    // 3. 如果初始把 accel bias 方差设得过小，滤波器就会更倾向于把误差硬塞进姿态
+    //
+    // 0.20 m/s^2 的量级表示：
+    // - accel bias 不是“完全未知”
+    // - 但也绝不能假设它从一开始就已经很准
+    double initial_ba_std_mps2{0.20};
 
     // 初始轮速比例因子标准差 0.05：
     // 相当于允许约 5% 的尺度误差，对未经精标的车载轮速是合理起点。
@@ -225,6 +259,15 @@ struct VehicleEskf3DConfig {
     // 当前实现会把这个量级用于 x/y/z 三轴 gyro bias。
     // 表示 bias 是慢变量，不希望它跳得太快，但也不能完全冻结。
     double process_bgz_std_radps{0.001};
+
+    // 加速度计 bias 随机游走 0.02 m/s^2：
+    // 这一版还没有走完整的“accel 主传播积分”，
+    // 因此这里不希望 accel bias 被建模成跳得很快的状态；
+    // 但既然它已经进入静止重力量测链，又必须允许它慢慢被修正。
+    //
+    // 0.02 m/s^2 属于“慢变但不是完全冻结”的保守起点，
+    // 更适合当前先做静止/低动态 tilt 扶正的工程阶段。
+    double process_ba_std_mps2{0.02};
 
     // 轮速比例因子随机游走 1e-4：
     // 默认认为尺度因子在单次回放中变化极慢，除非后续验证发现轮胎工况变化很强。
@@ -693,13 +736,14 @@ public:
     //   dv_n, dv_e, dv_d,
     //   dtheta_x, dtheta_y, dtheta_z,
     //   dbg_x, dbg_y, dbg_z,
+    //   dba_x, dba_y, dba_z,
     //   ds_odo ]
     //
-    // 这一版已经升级为完整 3D 姿态误差 + 3 轴陀螺 bias。
+    // 这一版已经升级为完整 3D 姿态误差 + 三轴 gyro bias + 三轴 accel bias。
     // 这样做的直接收益是：
     // 1. roll/pitch 不再被硬锁在 0
     // 2. 车体系速度和导航系速度之间的映射可以真正走 3D 旋转
-    // 3. 静止 ZARU 可以同时约束三轴 gyro bias
+    // 3. 静止重力量测可以开始区分“姿态歪了”和“accel 自己偏了”
     enum ErrorStateIndex : int {
         kPosN = 0,
         kPosE = 1,
@@ -713,7 +757,10 @@ public:
         kBiasGx = 9,
         kBiasGy = 10,
         kBiasGz = 11,
-        kOdoScale = 12,
+        kBiasAx = 12,
+        kBiasAy = 13,
+        kBiasAz = 14,
+        kOdoScale = 15,
     };
 
     explicit VehicleEskf3D(VehicleEskf3DConfig config = {});

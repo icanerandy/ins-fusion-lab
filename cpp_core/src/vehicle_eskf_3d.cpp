@@ -15,7 +15,7 @@ constexpr double kPi = 3.14159265358979323846;
 using Vector3d = Eigen::Vector3d;
 using Matrix3d = Eigen::Matrix3d;
 using RowVectorState = Eigen::Matrix<double, 1, VehicleEskf3D::kErrorStateDim>;
-using Matrix3x13 = Eigen::Matrix<double, 3, VehicleEskf3D::kErrorStateDim>;
+using Matrix3xState = Eigen::Matrix<double, 3, VehicleEskf3D::kErrorStateDim>;
 
 core::Quaternion QuaternionFromRollPitchYaw(
     double roll_rad,
@@ -238,31 +238,6 @@ core::Quaternion ReplaceYawPreserveTilt(
     return QuaternionFromRollPitchYaw(roll_rad, pitch_rad, yaw_rad);
 }
 
-core::Quaternion BlendTiltFromAccel(
-    const core::Quaternion& q_nb,
-    const core::Vector3& accel_mps2,
-    double alpha
-) {
-    const double yaw_rad = YawFromQuaternion(q_nb);
-    const core::Quaternion accel_tilt_q = QuaternionFromAccelAndYaw(accel_mps2, yaw_rad);
-
-    double current_roll_rad = 0.0;
-    double current_pitch_rad = 0.0;
-    RollPitchFromQuaternion(q_nb, &current_roll_rad, &current_pitch_rad);
-
-    double measured_roll_rad = 0.0;
-    double measured_pitch_rad = 0.0;
-    RollPitchFromQuaternion(accel_tilt_q, &measured_roll_rad, &measured_pitch_rad);
-
-    const double blended_roll_rad =
-        current_roll_rad +
-        alpha * NormalizeAngle(measured_roll_rad - current_roll_rad);
-    const double blended_pitch_rad =
-        current_pitch_rad +
-        alpha * NormalizeAngle(measured_pitch_rad - current_pitch_rad);
-    return QuaternionFromRollPitchYaw(blended_roll_rad, blended_pitch_rad, yaw_rad);
-}
-
 core::Quaternion IntegrateQuaternion(
     const core::Quaternion& q_nb,
     const Vector3d& gyro_body_radps,
@@ -304,6 +279,75 @@ Vector3d ToEigen(const core::Vector3& value) {
 
 core::Vector3 ToCore(const Vector3d& value) {
     return core::Vector3{value.x(), value.y(), value.z()};
+}
+
+Vector3d GravityNed(double gravity_mps2) {
+    return Vector3d{0.0, 0.0, gravity_mps2};
+}
+
+Vector3d PredictedStaticSpecificForceBody(
+    const core::Quaternion& q_nb,
+    const core::Vector3& accel_bias_mps2,
+    double gravity_mps2
+) {
+    const Matrix3d c_bn = RotationMatrixFromQuaternion(q_nb).transpose();
+    return -c_bn * GravityNed(gravity_mps2) + ToEigen(accel_bias_mps2);
+}
+
+Eigen::Matrix<double, 3, VehicleEskf3D::kErrorStateDim> GravitySpecificForceJacobian(
+    const core::Quaternion& q_nb,
+    const core::Vector3& accel_bias_mps2,
+    double gravity_mps2
+) {
+    Eigen::Matrix<double, 3, VehicleEskf3D::kErrorStateDim> H =
+        Eigen::Matrix<double, 3, VehicleEskf3D::kErrorStateDim>::Zero();
+
+    // 姿态 Jacobian 故意走数值差分。
+    //
+    // 当前误差姿态采用的是“左乘小角度四元数回灌”：
+    //   q_new = dq(dtheta) * q_old
+    //
+    // 只要 dtheta 的坐标系口径或正负号有一点没对齐，
+    // gravity 量测就会把 roll/pitch 往相反方向推。
+    // 与其在这里手推一大坨更容易出符号问题的解析式，
+    // 不如直接复用同一套 quaternion 回灌规则做数值差分。
+    constexpr double kTiltJacobianEpsRad = 1e-5;
+    for (int axis = 0; axis < 3; ++axis) {
+        Vector3d dtheta = Vector3d::Zero();
+        dtheta(axis) = kTiltJacobianEpsRad;
+
+        core::Quaternion delta_q_plus{
+            1.0,
+            0.5 * dtheta.x(),
+            0.5 * dtheta.y(),
+            0.5 * dtheta.z(),
+        };
+        core::Quaternion delta_q_minus{
+            1.0,
+            -0.5 * dtheta.x(),
+            -0.5 * dtheta.y(),
+            -0.5 * dtheta.z(),
+        };
+
+        const core::Quaternion q_plus = NormalizeQuaternion(
+            QuaternionMultiply(delta_q_plus, q_nb)
+        );
+        const core::Quaternion q_minus = NormalizeQuaternion(
+            QuaternionMultiply(delta_q_minus, q_nb)
+        );
+
+        const Vector3d h_plus =
+            PredictedStaticSpecificForceBody(q_plus, accel_bias_mps2, gravity_mps2);
+        const Vector3d h_minus =
+            PredictedStaticSpecificForceBody(q_minus, accel_bias_mps2, gravity_mps2);
+        H.col(VehicleEskf3D::kThetaX + axis) =
+            (h_plus - h_minus) / (2.0 * kTiltJacobianEpsRad);
+    }
+
+    // accel bias 对 gravity specific force 量测的 Jacobian 是 3x3 单位阵：
+    // bias 多大，预测量测就整体平移多大。
+    H.block<3, 3>(0, VehicleEskf3D::kBiasAx) = Matrix3d::Identity();
+    return H;
 }
 
 Vector3d BodyVelocityFromNominal(const core::NominalState3D& state) {
@@ -358,8 +402,8 @@ bool RunKalmanUpdate(
     //   S = H * P * H' + R
     //
     // 其中：
-    //   H：把 13 维误差状态映射到量测空间的 Jacobian
-    //   P：当前 13x13 误差协方差
+    //   H：把 16 维误差状态映射到量测空间的 Jacobian
+    //   P：当前 16x16 误差协方差
     //   R：当前量测空间下的量测噪声协方差
     //
     // 直观理解：
@@ -393,7 +437,7 @@ bool RunKalmanUpdate(
     // Kalman 增益：
     //   K = P * H' * S^-1
     //
-    // K 的作用是把“量测空间里的创新”转换成“13 维误差状态修正量”。
+    // K 的作用是把“量测空间里的创新”转换成“16 维误差状态修正量”。
     // 哪些状态更不确定、哪些量测更可靠，就会体现在 K 的数值里。
     const Eigen::Matrix<double, VehicleEskf3D::kErrorStateDim, MeasurementDim> kalman_gain =
         P * H.transpose() * solver.solve(
@@ -672,18 +716,80 @@ core::ReplayStepResult VehicleEskf3D::Predict(const core::ImuSample& imu_sample)
 
         if (config_.enable_tilt_leveling &&
             config_.tilt_leveling_time_constant_s > 0.0) {
+            const core::Vector3 corrected_accel_mps2 = ToCore(
+                ToEigen(imu_body_sample.accel_mps2) - ToEigen(state_.accel_bias_mps2)
+            );
             const double accel_abs_error =
-                std::abs(Norm(imu_body_sample.accel_mps2) - config_.gravity_mps2);
+                std::abs(Norm(corrected_accel_mps2) - config_.gravity_mps2);
             const double gyro_abs_radps = Norm(imu_body_sample.gyro_radps);
             result.debug.tilt_leveling.accel_abs_error_mps2 = accel_abs_error;
             result.debug.tilt_leveling.gyro_abs_radps = gyro_abs_radps;
+            result.debug.tilt_leveling.gate = config_.tilt_leveling_nis_gate;
             if (accel_abs_error <= config_.tilt_leveling_accel_abs_error_mps2 &&
                 gyro_abs_radps <= config_.tilt_leveling_gyro_abs_threshold_radps) {
                 result.debug.tilt_leveling.candidate = true;
-                const double alpha =
-                    1.0 - std::exp(-dt_s / config_.tilt_leveling_time_constant_s);
-                state_.q_nb = BlendTiltFromAccel(state_.q_nb, imu_body_sample.accel_mps2, alpha);
-                result.debug.tilt_leveling.applied = true;
+
+                // 低动态 gravity update：
+                //   z = accel_measured_body
+                //   h(x) = -C_bn(q) * g_n + b_a
+                //
+                // 和 static gravity update 用同一套物理模型，
+                // 但这里通过更大的量测噪声和更慢的信息释放速度，
+                // 把它降级成“路上轻轻扶正”的弱约束。
+                const Vector3d measured_specific_force = ToEigen(imu_body_sample.accel_mps2);
+                const Vector3d predicted_specific_force = PredictedStaticSpecificForceBody(
+                    state_.q_nb,
+                    state_.accel_bias_mps2,
+                    config_.gravity_mps2
+                );
+                const Eigen::Matrix<double, 3, 1> innovation =
+                    measured_specific_force - predicted_specific_force;
+                const Eigen::Matrix<double, 3, kErrorStateDim> H_tilt =
+                    GravitySpecificForceJacobian(
+                        state_.q_nb,
+                        state_.accel_bias_mps2,
+                        config_.gravity_mps2
+                    );
+
+                Eigen::Matrix<double, 3, 3> R_tilt = Matrix3d::Identity();
+                const double base_gravity_vector_std_mps2 = std::max(
+                    1e-3,
+                    config_.gravity_mps2 * config_.tilt_leveling_std_rad
+                );
+
+                // 这里继续保留“time constant”语义，但不再直接混欧拉角。
+                //
+                // 做法是把每一帧低动态 gravity 量测的信息量摊薄：
+                // - dt 很小而 tau 很大时，每帧只释放一小点信息
+                // - 连续很多帧都满足低动态时，信息才慢慢累计起来
+                //
+                // 工程意义：
+                // - 保住“路上轻轻扶正”的效果
+                // - 但避免单帧误检就把 tilt 硬拉偏
+                const double info_release_scale = std::max(
+                    config_.tilt_leveling_time_constant_s / std::max(dt_s, 1e-3),
+                    1.0
+                );
+                const double effective_std_mps2 =
+                    base_gravity_vector_std_mps2 * std::sqrt(info_release_scale);
+                R_tilt *= effective_std_mps2 * effective_std_mps2;
+
+                ErrorVector dx_tilt = ErrorVector::Zero();
+                double nis_tilt = 0.0;
+                const bool tilt_accepted = RunKalmanUpdate<3>(
+                    innovation,
+                    H_tilt,
+                    R_tilt,
+                    config_.tilt_leveling_nis_gate,
+                    &covariance_,
+                    &dx_tilt,
+                    &nis_tilt
+                );
+                result.debug.tilt_leveling.nis = nis_tilt;
+                if (tilt_accepted) {
+                    ApplyErrorCorrection(dx_tilt);
+                    result.debug.tilt_leveling.applied = true;
+                }
             }
         }
     } else {
@@ -1761,8 +1867,11 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
     // 静止检测还在看原始 IMU 轴，也会导致门限和 bias 更新口径不一致。
     const core::ImuSample imu_body_sample = TransformImuSampleToVehicleFrame(imu_sample);
 
+    const core::Vector3 corrected_static_accel_mps2 = ToCore(
+        ToEigen(imu_body_sample.accel_mps2) - ToEigen(state_.accel_bias_mps2)
+    );
     const double accel_abs_error =
-        std::abs(Norm(imu_body_sample.accel_mps2) - config_.gravity_mps2);
+        std::abs(Norm(corrected_static_accel_mps2) - config_.gravity_mps2);
     const double gyro_abs_radps = config_.enable_full_3d_nominal_attitude
         ? Norm(imu_body_sample.gyro_radps)
         : std::abs(imu_body_sample.gyro_radps.z);
@@ -1828,7 +1937,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
         //
         // 在静止窗口里，真实角速度可以近似看成 0，
         // 所以三轴陀螺读数都主要由 bias 主导。
-        Matrix3x13 H_bias = Matrix3x13::Zero();
+        Matrix3xState H_bias = Matrix3xState::Zero();
         H_bias.block<3, 3>(0, kBiasGx) = Matrix3d::Identity();
         result.debug.static_gyro_bias.measured = imu_body_sample.gyro_radps;
         result.debug.static_gyro_bias.predicted = state_.gyro_bias_radps;
@@ -1893,19 +2002,20 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
 
     if (config_.enable_full_3d_nominal_attitude &&
         config_.enable_static_tilt_update) {
-        // 静止 tilt 伪量测：
-        //   z = [roll_from_accel, pitch_from_accel]
-        //   h(x) = [roll_nominal, pitch_nominal]
+        // 静止重力量测：
+        //   z = accel_measured_body
+        //   h(x) = -C_bn(q) * g_n + b_a
         //
-        // 这里不再像旧版那样“检测到静止就直接把 q 重置到重力方向”，
-        // 而是把重力对准变成一个正式的 2 维 Kalman 量测：
-        // 1. 创新可见
-        // 2. NIS 可门控
-        // 3. 协方差会同步收缩
+        // 大白话：
+        // 1. 车静止时，加速度计测到的主要就是“重力在车体系里的样子”
+        // 2. 但真实传感器读数里还夹着 accel bias
+        // 3. 因此这里不再只问“roll/pitch 角度差多少”，
+        //    而是直接比较整根 3D 重力向量
         //
-        // 这对当前低成本车载项目更重要，因为我们现在最需要的是：
-        // “知道静止调平何时生效、何时应该拒绝”，
-        // 而不是把姿态 silently 硬改掉。
+        // 这么做的直接收益是：
+        // 1. 静止窗口里，姿态误差和 accel bias 可以开始被区分开
+        // 2. 后续如果继续做低动态 gravity leveling，也能复用同一套物理模型
+        // 3. 量测仍然走 NIS 和协方差，不需要退回到“硬改四元数”
         result.debug.static_tilt.attempted = true;
 
         double predicted_roll_rad = 0.0;
@@ -1915,15 +2025,10 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
         double measured_roll_rad = 0.0;
         double measured_pitch_rad = 0.0;
         RollPitchFromAccel(
-            imu_body_sample.accel_mps2,
+            corrected_static_accel_mps2,
             &measured_roll_rad,
             &measured_pitch_rad
         );
-
-        Eigen::Matrix<double, 2, 1> innovation;
-        innovation <<
-            NormalizeAngle(measured_roll_rad - predicted_roll_rad),
-            NormalizeAngle(measured_pitch_rad - predicted_pitch_rad);
 
         result.debug.static_tilt.measured = core::Vector3{
             measured_roll_rad,
@@ -1936,26 +2041,42 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
             0.0,
         };
         result.debug.static_tilt.innovation = core::Vector3{
-            innovation(0),
-            innovation(1),
+            NormalizeAngle(measured_roll_rad - predicted_roll_rad),
+            NormalizeAngle(measured_pitch_rad - predicted_pitch_rad),
             0.0,
         };
 
-        Eigen::Matrix<double, 2, kErrorStateDim> H_tilt =
-            Eigen::Matrix<double, 2, kErrorStateDim>::Zero();
+        const Vector3d measured_specific_force = ToEigen(imu_body_sample.accel_mps2);
+        const Vector3d predicted_specific_force = PredictedStaticSpecificForceBody(
+            state_.q_nb,
+            state_.accel_bias_mps2,
+            config_.gravity_mps2
+        );
+        const Eigen::Matrix<double, 3, 1> innovation =
+            measured_specific_force - predicted_specific_force;
+        const Eigen::Matrix<double, 3, kErrorStateDim> H_tilt =
+            GravitySpecificForceJacobian(
+                state_.q_nb,
+                state_.accel_bias_mps2,
+                config_.gravity_mps2
+            );
 
-        // 小角度误差下，dtheta_x / dtheta_y 可以近似看成 roll / pitch 的一阶修正量。
-        // 这不是“严格欧拉角微分的完整表达式”，
-        // 但对当前静止窗口下的小姿态修正已经足够实用，
-        // 也能保持实现简单透明，便于后续继续替换成更完整的重力向量量测模型。
-        H_tilt(0, kThetaX) = 1.0;
-        H_tilt(1, kThetaY) = 1.0;
+        Eigen::Matrix<double, 3, 3> R_tilt = Matrix3d::Identity();
 
-        Eigen::Matrix<double, 2, 2> R_tilt = Eigen::Matrix<double, 2, 2>::Zero();
-        R_tilt(0, 0) = config_.static_tilt_std_rad * config_.static_tilt_std_rad;
-        R_tilt(1, 1) = R_tilt(0, 0);
+        // 旧配置里的 static_tilt_std_rad 仍然保留“静止 tilt 可信度”语义，
+        // 这里只把它换算成一根长度约为 g 的向量允许抖动多大。
+        //
+        // 小角度下，向量末端弧长近似 g * angle，
+        // 因此这是一个很自然的工程换算：
+        // - 3 deg 角度不确定度
+        // - 约等于 g * 3deg 的向量量测标准差
+        const double gravity_vector_std_mps2 = std::max(
+            1e-3,
+            config_.gravity_mps2 * config_.static_tilt_std_rad
+        );
+        R_tilt *= gravity_vector_std_mps2 * gravity_vector_std_mps2;
 
-        tilt_accepted = RunKalmanUpdate<2>(
+        tilt_accepted = RunKalmanUpdate<3>(
             innovation,
             H_tilt,
             R_tilt,
@@ -2031,7 +2152,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
         //
         // 默认不走这条路径，因为它不会留下协方差和 NIS 的诊断痕迹。
         state_.q_nb = QuaternionFromAccelAndYaw(
-            imu_body_sample.accel_mps2,
+            corrected_static_accel_mps2,
             YawFromQuaternion(state_.q_nb)
         );
     }
@@ -2084,6 +2205,10 @@ void VehicleEskf3D::ResetCovariance() {
         config_.initial_bgz_std_radps * config_.initial_bgz_std_radps;
     covariance_(kBiasGy, kBiasGy) = covariance_(kBiasGx, kBiasGx);
     covariance_(kBiasGz, kBiasGz) = covariance_(kBiasGx, kBiasGx);
+    covariance_(kBiasAx, kBiasAx) =
+        config_.initial_ba_std_mps2 * config_.initial_ba_std_mps2;
+    covariance_(kBiasAy, kBiasAy) = covariance_(kBiasAx, kBiasAx);
+    covariance_(kBiasAz, kBiasAz) = covariance_(kBiasAx, kBiasAx);
     covariance_(kOdoScale, kOdoScale) =
         config_.initial_odo_scale_std * config_.initial_odo_scale_std;
 }
@@ -2141,6 +2266,10 @@ void VehicleEskf3D::PropagateCovariance(double dt_s) {
         config_.process_bgz_std_radps * config_.process_bgz_std_radps * dt_s;
     Q(kBiasGy, kBiasGy) = Q(kBiasGx, kBiasGx);
     Q(kBiasGz, kBiasGz) = Q(kBiasGx, kBiasGx);
+    Q(kBiasAx, kBiasAx) =
+        config_.process_ba_std_mps2 * config_.process_ba_std_mps2 * dt_s;
+    Q(kBiasAy, kBiasAy) = Q(kBiasAx, kBiasAx);
+    Q(kBiasAz, kBiasAz) = Q(kBiasAx, kBiasAx);
     Q(kOdoScale, kOdoScale) =
         config_.process_odo_scale_std * config_.process_odo_scale_std * dt_s;
 
@@ -2173,6 +2302,9 @@ void VehicleEskf3D::ApplyErrorCorrection(const ErrorVector& dx) {
 
     state_.gyro_bias_radps = ToCore(
         ToEigen(state_.gyro_bias_radps) + dx.segment<3>(kBiasGx)
+    );
+    state_.accel_bias_mps2 = ToCore(
+        ToEigen(state_.accel_bias_mps2) + dx.segment<3>(kBiasAx)
     );
     state_.odo_scale = std::clamp(
         state_.odo_scale + dx(kOdoScale),

@@ -143,6 +143,16 @@ def build_stable_replay_config(
         "INS_FUSION_TILT_LEVELING_TIME_CONSTANT_S",
         filter_config.tilt_leveling_time_constant_s,
     )
+    filter_config.tilt_leveling_std_rad = math.radians(
+        env_float(
+            "INS_FUSION_TILT_LEVELING_STD_DEG",
+            math.degrees(filter_config.tilt_leveling_std_rad),
+        )
+    )
+    filter_config.tilt_leveling_nis_gate = env_float(
+        "INS_FUSION_TILT_LEVELING_NIS_GATE",
+        filter_config.tilt_leveling_nis_gate,
+    )
     filter_config.static_gyro_bias_blend_alpha = env_float(
         "INS_FUSION_STATIC_GYRO_BIAS_BLEND_ALPHA",
         filter_config.static_gyro_bias_blend_alpha,

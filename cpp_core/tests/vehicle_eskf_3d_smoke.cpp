@@ -230,6 +230,154 @@ void TestStaticTiltHardResetPreservesYaw() {
     );
 }
 
+void TestStaticGravityUpdateUsesAccelBiasToReduceFalseTilt() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    const auto run_filter = [](double initial_ba_std_mps2, double process_ba_std_mps2) {
+        VehicleEskf3DConfig config{};
+        config.enable_full_3d_nominal_attitude = true;
+        config.enable_static_tilt_update = true;
+        config.enable_static_tilt_hard_reset = false;
+        config.enable_tilt_leveling = false;
+        config.initial_attitude_std_rad = 8.0 * kPi / 180.0;
+        config.initial_ba_std_mps2 = initial_ba_std_mps2;
+        config.process_ba_std_mps2 = process_ba_std_mps2;
+        config.static_tilt_std_rad = 2.0 * kPi / 180.0;
+
+        VehicleEskf3D filter{config};
+
+        NominalState3D state{};
+        state.initialized = true;
+        state.timestamp_ms = 0;
+        state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+        filter.Initialize(state);
+
+        ImuSample imu{};
+        imu.valid = true;
+        imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+
+        // 这里故意放一个放大过的静止 accel 偏置。
+        //
+        // 目的不是模拟“最真实的常见值”，
+        // 而是让 smoke test 更容易分辨：
+        // - 允许 accel bias 参与估计
+        // - 和“把 accel bias 几乎冻结住”
+        // 这两条链路到底有没有行为差异。
+        imu.accel_mps2 = Vector3{0.8, -0.5, -config.gravity_mps2};
+
+        WheelSpeedSample wheel{};
+        wheel.valid = true;
+        wheel.speed_mps = 0.0;
+
+        ins_fusion::core::ReplayStepResult result{};
+        for (int step = 1; step <= 20; ++step) {
+            imu.timestamp_ms = step * 1000;
+            wheel.timestamp_ms = imu.timestamp_ms;
+            result = filter.UpdateStaticConstraint(imu, wheel);
+        }
+        return result;
+    };
+
+    const auto flexible_bias_result = run_filter(0.30, 0.01);
+    const auto frozen_bias_result = run_filter(1e-6, 1e-6);
+
+    const double flexible_roll_rad = RollFromQuaternion(flexible_bias_result.state.q_nb);
+    const double flexible_pitch_rad = PitchFromQuaternion(flexible_bias_result.state.q_nb);
+    const double frozen_roll_rad = RollFromQuaternion(frozen_bias_result.state.q_nb);
+    const double frozen_pitch_rad = PitchFromQuaternion(frozen_bias_result.state.q_nb);
+
+    const double flexible_tilt_norm_rad =
+        std::hypot(flexible_roll_rad, flexible_pitch_rad);
+    const double frozen_tilt_norm_rad =
+        std::hypot(frozen_roll_rad, frozen_pitch_rad);
+
+    Require(
+        flexible_bias_result.debug.static_tilt.attempted,
+        "static gravity update should be attempted when accel bias is free"
+    );
+    Require(
+        flexible_bias_result.debug.static_tilt.accepted,
+        "static gravity update should be accepted when accel bias is free"
+    );
+    Require(
+        std::abs(flexible_bias_result.state.accel_bias_mps2.x) > 0.02,
+        "static gravity update should let accel bias state absorb part of x-axis error"
+    );
+    Require(
+        std::abs(flexible_bias_result.state.accel_bias_mps2.y) > 0.01,
+        "static gravity update should let accel bias state absorb part of y-axis error"
+    );
+    Require(
+        flexible_tilt_norm_rad < frozen_tilt_norm_rad,
+        "free accel bias should reduce the false static tilt compared with frozen accel bias"
+    );
+}
+
+void TestTiltLevelingKalmanUpdateReducesLowDynamicTiltError() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_tilt_leveling = true;
+    config.enable_static_tilt_update = false;
+    config.enable_xy_gyro_tilt_propagation = false;
+    config.initial_attitude_std_rad = 12.0 * kPi / 180.0;
+    config.tilt_leveling_accel_abs_error_mps2 = 0.10;
+    config.tilt_leveling_gyro_abs_threshold_radps = 0.02;
+    config.tilt_leveling_time_constant_s = 0.2;
+    config.tilt_leveling_std_rad = 2.0 * kPi / 180.0;
+
+    VehicleEskf3D filter{config};
+
+    constexpr double initial_roll_rad = 10.0 * kPi / 180.0;
+    constexpr double initial_pitch_rad = -6.0 * kPi / 180.0;
+    constexpr double initial_yaw_rad = 20.0 * kPi / 180.0;
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.q_nb = QuaternionFromRollPitchYaw(
+        initial_roll_rad,
+        initial_pitch_rad,
+        initial_yaw_rad
+    );
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -config.gravity_mps2};
+
+    ins_fusion::core::ReplayStepResult result{};
+    for (int step = 1; step <= 50; ++step) {
+        imu.timestamp_ms = step * 20;
+        result = filter.Predict(imu);
+    }
+
+    const double updated_roll_rad = RollFromQuaternion(result.state.q_nb);
+    const double updated_pitch_rad = PitchFromQuaternion(result.state.q_nb);
+
+    Require(result.debug.tilt_leveling.candidate, "tilt leveling should enter low-dynamic candidate state");
+    Require(result.debug.tilt_leveling.applied, "tilt leveling should apply gravity Kalman update");
+    Require(
+        std::abs(updated_roll_rad) < std::abs(initial_roll_rad),
+        "tilt leveling Kalman update should reduce roll error"
+    );
+    Require(
+        std::abs(updated_pitch_rad) < std::abs(initial_pitch_rad),
+        "tilt leveling Kalman update should reduce pitch error"
+    );
+}
+
 void TestGnssRecoveryWarmupSkipsEdgeFixes() {
     using ins_fusion::core::LocalGnssMeasurement;
     using ins_fusion::core::NominalState3D;
@@ -1157,6 +1305,8 @@ int main() {
     try {
         TestStaticTiltUpdateReducesTiltError();
         TestStaticTiltHardResetPreservesYaw();
+        TestStaticGravityUpdateUsesAccelBiasToReduceFalseTilt();
+        TestTiltLevelingKalmanUpdateReducesLowDynamicTiltError();
         TestGnssRecoveryWarmupSkipsEdgeFixes();
         TestGnssRecoverySoftStartHoldsVelocityAndCourse();
         TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis();
