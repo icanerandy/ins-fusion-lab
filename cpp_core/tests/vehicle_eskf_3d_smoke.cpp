@@ -1,4 +1,5 @@
 #include "ins_fusion/nav/vehicle_eskf_3d.h"
+#include "ins_fusion/app/realtime_fusion.h"
 #include "ins_fusion/app/short_outage_evaluator.h"
 
 #include <cmath>
@@ -582,6 +583,83 @@ void TestForwardAccelPropagationSkipsWhenWheelIsStale() {
             wheel_result.debug.current_forward_speed_mps
         ) < 1e-6,
         "forward speed should stay at the last wheel-updated value when forward accel propagation is blocked"
+    );
+}
+
+void TestRealtimeFusionHappyPathProducesUnifiedOutput() {
+    using ins_fusion::app::RealtimeFusion;
+    using ins_fusion::app::RealtimeFusionConfig;
+    using ins_fusion::core::FusionInputKind;
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+
+    RealtimeFusionConfig config{};
+    config.enable_nhc = true;
+    config.enable_static_constraint = true;
+    config.filter.enable_full_3d_nominal_attitude = true;
+    config.filter.enable_tilt_leveling = false;
+    config.filter.enable_static_tilt_update = false;
+
+    RealtimeFusion fusion{config};
+
+    LocalGnssMeasurement init_fix{};
+    init_fix.timestamp_ms = 1000;
+    init_fix.useful = true;
+    init_fix.has_position = true;
+    init_fix.has_velocity = true;
+    init_fix.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    init_fix.velocity_ned_mps = Vector3{5.0, 0.0, 0.0};
+    init_fix.hdop = 1.0;
+    init_fix.satellites_used = 12;
+
+    const auto gnss_output = fusion.ProcessGnss(init_fix);
+    Require(
+        gnss_output.input_kind == FusionInputKind::kGnssPosition,
+        "realtime fusion GNSS path should tag output as GNSS input"
+    );
+    Require(
+        gnss_output.solution.initialized,
+        "realtime fusion should initialize solution from the first GNSS fix"
+    );
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1020;
+    wheel.valid = true;
+    wheel.speed_mps = 5.0;
+    const auto wheel_output = fusion.ProcessWheelSpeed(wheel);
+    Require(
+        wheel_output.input_kind == FusionInputKind::kWheelSpeed,
+        "realtime fusion wheel path should tag output as wheel input"
+    );
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1040;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -config.filter.gravity_mps2};
+    const auto imu_output = fusion.ProcessImu(imu);
+
+    Require(
+        imu_output.input_kind == FusionInputKind::kImu,
+        "realtime fusion IMU path should tag output as IMU input"
+    );
+    Require(
+        imu_output.flags.imu_propagated,
+        "realtime fusion IMU path should propagate IMU state"
+    );
+    Require(
+        imu_output.solution.timestamp_ms == imu.timestamp_ms,
+        "realtime fusion solution timestamp should track the latest processed IMU sample"
+    );
+    Require(
+        imu_output.mode.allow_nhc == imu_output.debug.policy_decision.allow_nhc,
+        "realtime fusion mode output should stay consistent with internal policy decision"
+    );
+    Require(
+        fusion.current_solution().timestamp_ms == imu.timestamp_ms,
+        "realtime fusion should expose the last solution snapshot"
     );
 }
 
@@ -1997,6 +2075,7 @@ int main() {
         TestTiltLevelingRejectsHighForwardAcceleration();
         TestForwardAccelPropagationIntegratesForwardSpeedBetweenWheelUpdates();
         TestForwardAccelPropagationSkipsWhenWheelIsStale();
+        TestRealtimeFusionHappyPathProducesUnifiedOutput();
         TestGnssRecoveryWarmupSkipsEdgeFixes();
         TestGnssRecoverySoftStartHoldsVelocityAndCourse();
         TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis();

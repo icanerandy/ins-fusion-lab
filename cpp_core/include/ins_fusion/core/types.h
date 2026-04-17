@@ -107,6 +107,12 @@ enum class ReplayEventKind : std::uint8_t {
     kGnssPosition = 2,
 };
 
+enum class FusionInputKind : std::uint8_t {
+    kImu = 0,
+    kWheelSpeed = 1,
+    kGnssPosition = 2,
+};
+
 struct ScalarMeasurementDebug {
     bool attempted{false};
     bool accepted{false};
@@ -225,6 +231,39 @@ struct ReplayDataset {
 
 struct ReplayHistory {
     std::vector<ReplayStepResult> steps{};
+};
+
+struct NavSolution {
+    std::int64_t timestamp_ms{0};
+    Vector3 position_ned_m{};
+    Vector3 velocity_ned_mps{};
+    Quaternion q_nb{};
+    double roll_rad{0.0};
+    double pitch_rad{0.0};
+    double yaw_rad{0.0};
+    double forward_speed_mps{0.0};
+    double lateral_speed_mps{0.0};
+    double vertical_speed_mps{0.0};
+    bool initialized{false};
+};
+
+struct FusionModeStatus {
+    bool gnss_outage_active{false};
+    bool static_candidate{false};
+    bool low_dynamic_tilt_candidate{false};
+    bool high_dynamic_turn{false};
+    bool nhc_outage_initial_hold_active{false};
+    bool allow_nhc{false};
+    bool allow_tilt_leveling{false};
+};
+
+struct FusionOutput {
+    FusionInputKind input_kind{FusionInputKind::kImu};
+    NavSolution solution{};
+    FusionModeStatus mode{};
+    UpdateUsageFlags flags{};
+    FilterDebugRecord debug{};
+    std::string note{};
 };
 
 }  // namespace ins_fusion::core

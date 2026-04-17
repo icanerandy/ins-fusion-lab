@@ -1,23 +1,30 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include "ins_fusion/app/realtime_fusion.h"
 #include "ins_fusion/app/replay_runner.h"
 #include "ins_fusion/app/short_outage_evaluator.h"
 
 namespace py = pybind11;
 
 PYBIND11_MODULE(ins_fusion_cpp, module) {
+    using ins_fusion::app::RealtimeFusion;
+    using ins_fusion::app::RealtimeFusionConfig;
     using ins_fusion::app::ReplayRunner;
     using ins_fusion::app::ReplayRunnerConfig;
     using ins_fusion::app::ShortOutageEvaluatorConfig;
     using ins_fusion::app::ShortOutageWindowResult;
     using ins_fusion::core::FilterDebugRecord;
+    using ins_fusion::core::FusionInputKind;
+    using ins_fusion::core::FusionModeStatus;
+    using ins_fusion::core::FusionOutput;
     using ins_fusion::core::GnssFix;
     using ins_fusion::core::GnssQualityLevel;
     using ins_fusion::core::ImuSample;
     using ins_fusion::core::LocalGnssMeasurement;
     using ins_fusion::core::ForwardAccelPropagationDebug;
     using ins_fusion::core::MotionContextDebug;
+    using ins_fusion::core::NavSolution;
     using ins_fusion::core::NominalState3D;
     using ins_fusion::core::PolicyDecisionDebug;
     using ins_fusion::core::Quaternion;
@@ -49,6 +56,11 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .value("IMU", ReplayEventKind::kImu)
         .value("WHEEL_SPEED", ReplayEventKind::kWheelSpeed)
         .value("GNSS_POSITION", ReplayEventKind::kGnssPosition);
+
+    py::enum_<FusionInputKind>(module, "FusionInputKind")
+        .value("IMU", FusionInputKind::kImu)
+        .value("WHEEL_SPEED", FusionInputKind::kWheelSpeed)
+        .value("GNSS_POSITION", FusionInputKind::kGnssPosition);
 
     py::class_<Vector3>(module, "Vector3")
         .def(py::init<>())
@@ -254,12 +266,59 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def(py::init<>())
         .def_readwrite("steps", &ReplayHistory::steps);
 
+    py::class_<NavSolution>(module, "NavSolution")
+        .def(py::init<>())
+        .def_readwrite("timestamp_ms", &NavSolution::timestamp_ms)
+        .def_readwrite("position_ned_m", &NavSolution::position_ned_m)
+        .def_readwrite("velocity_ned_mps", &NavSolution::velocity_ned_mps)
+        .def_readwrite("q_nb", &NavSolution::q_nb)
+        .def_readwrite("roll_rad", &NavSolution::roll_rad)
+        .def_readwrite("pitch_rad", &NavSolution::pitch_rad)
+        .def_readwrite("yaw_rad", &NavSolution::yaw_rad)
+        .def_readwrite("forward_speed_mps", &NavSolution::forward_speed_mps)
+        .def_readwrite("lateral_speed_mps", &NavSolution::lateral_speed_mps)
+        .def_readwrite("vertical_speed_mps", &NavSolution::vertical_speed_mps)
+        .def_readwrite("initialized", &NavSolution::initialized);
+
+    py::class_<FusionModeStatus>(module, "FusionModeStatus")
+        .def(py::init<>())
+        .def_readwrite("gnss_outage_active", &FusionModeStatus::gnss_outage_active)
+        .def_readwrite("static_candidate", &FusionModeStatus::static_candidate)
+        .def_readwrite(
+            "low_dynamic_tilt_candidate",
+            &FusionModeStatus::low_dynamic_tilt_candidate
+        )
+        .def_readwrite("high_dynamic_turn", &FusionModeStatus::high_dynamic_turn)
+        .def_readwrite(
+            "nhc_outage_initial_hold_active",
+            &FusionModeStatus::nhc_outage_initial_hold_active
+        )
+        .def_readwrite("allow_nhc", &FusionModeStatus::allow_nhc)
+        .def_readwrite("allow_tilt_leveling", &FusionModeStatus::allow_tilt_leveling);
+
+    py::class_<FusionOutput>(module, "FusionOutput")
+        .def(py::init<>())
+        .def_readwrite("input_kind", &FusionOutput::input_kind)
+        .def_readwrite("solution", &FusionOutput::solution)
+        .def_readwrite("mode", &FusionOutput::mode)
+        .def_readwrite("flags", &FusionOutput::flags)
+        .def_readwrite("debug", &FusionOutput::debug)
+        .def_readwrite("note", &FusionOutput::note);
+
     py::class_<ReplayDataset>(module, "ReplayDataset")
         .def(py::init<>())
         .def_readwrite("imu_samples", &ReplayDataset::imu_samples)
         .def_readwrite("wheel_speed_samples", &ReplayDataset::wheel_speed_samples)
         .def_readwrite("gnss_fixes", &ReplayDataset::gnss_fixes)
         .def_readwrite("local_gnss_measurements", &ReplayDataset::local_gnss_measurements);
+
+    py::class_<RealtimeFusionConfig>(module, "RealtimeFusionConfig")
+        .def(py::init<>())
+        .def_readwrite("filter", &RealtimeFusionConfig::filter)
+        .def_readwrite("enable_gnss_position_update", &RealtimeFusionConfig::enable_gnss_position_update)
+        .def_readwrite("enable_wheel_speed_update", &RealtimeFusionConfig::enable_wheel_speed_update)
+        .def_readwrite("enable_nhc", &RealtimeFusionConfig::enable_nhc)
+        .def_readwrite("enable_static_constraint", &RealtimeFusionConfig::enable_static_constraint);
 
     py::class_<VehicleEskf3DConfig>(module, "VehicleEskf3DConfig")
         .def(py::init<>())
@@ -714,6 +773,16 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
                 self.SetCovariance(covariance);
             }
         );
+
+    py::class_<RealtimeFusion>(module, "RealtimeFusion")
+        .def(py::init<RealtimeFusionConfig>(), py::arg("config") = RealtimeFusionConfig{})
+        .def("reset", &RealtimeFusion::Reset)
+        .def("process_imu", &RealtimeFusion::ProcessImu)
+        .def("process_wheel_speed", &RealtimeFusion::ProcessWheelSpeed)
+        .def("process_gnss", &RealtimeFusion::ProcessGnss)
+        .def("set_gnss_availability", &RealtimeFusion::SetGnssAvailability)
+        .def_property_readonly("current_solution", &RealtimeFusion::current_solution)
+        .def_property_readonly("current_mode", &RealtimeFusion::current_mode);
 
     py::class_<ReplayRunnerConfig>(module, "ReplayRunnerConfig")
         .def(py::init<>())

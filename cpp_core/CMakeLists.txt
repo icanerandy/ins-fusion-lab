@@ -3,6 +3,7 @@ add_library(
     src/log_readers.cpp
     src/local_frame.cpp
     src/replay_dataset.cpp
+    src/realtime_fusion.cpp
     src/vehicle_eskf_3d.cpp
     src/replay_runner.cpp
     src/short_outage_evaluator.cpp

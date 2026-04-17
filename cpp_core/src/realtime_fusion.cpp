@@ -1,0 +1,262 @@
+#include "ins_fusion/app/realtime_fusion.h"
+
+#include <cmath>
+
+namespace ins_fusion::app {
+namespace {
+
+template <typename MeasurementDebug>
+void MergeMeasurementDebug(MeasurementDebug* target, const MeasurementDebug& source) {
+    if (source.attempted || source.accepted || source.gate != 0.0) {
+        *target = source;
+    }
+}
+
+void MergeForwardAccelDebug(
+    core::ForwardAccelPropagationDebug* target,
+    const core::ForwardAccelPropagationDebug& source
+) {
+    if (source.candidate ||
+        source.applied ||
+        source.wheel_age_s != 0.0 ||
+        source.forward_linear_accel_mps2 != 0.0) {
+        *target = source;
+    }
+}
+
+void MergeStaticDetectionDebug(
+    core::StaticDetectionDebug* target,
+    const core::StaticDetectionDebug& source
+) {
+    if (source.detected ||
+        source.wheel_speed_mps != 0.0 ||
+        source.accel_abs_error_mps2 != 0.0 ||
+        source.gyro_abs_radps != 0.0) {
+        *target = source;
+    }
+}
+
+void MergeMotionContextDebug(
+    core::MotionContextDebug* target,
+    const core::MotionContextDebug& source
+) {
+    if (source.gnss_outage_active ||
+        source.static_candidate ||
+        source.low_dynamic_tilt_candidate ||
+        source.high_dynamic_turn ||
+        source.nhc_outage_initial_hold_active ||
+        source.gnss_outage_duration_s != 0.0 ||
+        source.wheel_speed_mps != 0.0 ||
+        source.effective_speed_mps != 0.0 ||
+        source.accel_abs_error_mps2 != 0.0 ||
+        source.longitudinal_accel_mps2 != 0.0 ||
+        source.lateral_accel_mps2 != 0.0 ||
+        source.vertical_accel_mps2 != 0.0 ||
+        source.gyro_abs_radps != 0.0 ||
+        source.yaw_rate_radps != 0.0) {
+        *target = source;
+    }
+}
+
+void MergePolicyDecisionDebug(
+    core::PolicyDecisionDebug* target,
+    const core::PolicyDecisionDebug& source
+) {
+    if (source.allow_nhc ||
+        source.allow_tilt_leveling ||
+        source.nhc_lateral_noise_scale != 1.0 ||
+        source.nhc_vertical_noise_scale != 1.0) {
+        *target = source;
+    }
+}
+
+core::ReplayStepResult MergeResults(
+    const core::ReplayStepResult& first,
+    const core::ReplayStepResult& second
+) {
+    core::ReplayStepResult merged = second;
+    merged.event_timestamp_ms = second.event_timestamp_ms != 0
+        ? second.event_timestamp_ms
+        : first.event_timestamp_ms;
+    merged.event_kind = second.event_kind;
+    merged.flags.imu_propagated = first.flags.imu_propagated || second.flags.imu_propagated;
+    merged.flags.wheel_applied = first.flags.wheel_applied || second.flags.wheel_applied;
+    merged.flags.gnss_position_applied =
+        first.flags.gnss_position_applied || second.flags.gnss_position_applied;
+    merged.flags.gnss_velocity_applied =
+        first.flags.gnss_velocity_applied || second.flags.gnss_velocity_applied;
+    merged.flags.gnss_course_applied =
+        first.flags.gnss_course_applied || second.flags.gnss_course_applied;
+    merged.flags.nhc_applied = first.flags.nhc_applied || second.flags.nhc_applied;
+    merged.flags.static_zero_applied =
+        first.flags.static_zero_applied || second.flags.static_zero_applied;
+    merged.flags.measurement_rejected =
+        first.flags.measurement_rejected || second.flags.measurement_rejected;
+
+    if (!first.note.empty() && !second.note.empty()) {
+        merged.note = first.note + " | " + second.note;
+    } else if (!first.note.empty()) {
+        merged.note = first.note;
+    }
+
+    merged.debug = first.debug;
+    if (second.debug.timestamp_ms != 0) {
+        merged.debug.timestamp_ms = second.debug.timestamp_ms;
+        merged.debug.event_kind = second.debug.event_kind;
+        merged.debug.covariance_diag = second.debug.covariance_diag;
+        merged.debug.current_forward_speed_mps = second.debug.current_forward_speed_mps;
+        merged.debug.current_lateral_speed_mps = second.debug.current_lateral_speed_mps;
+        merged.debug.current_vertical_speed_mps = second.debug.current_vertical_speed_mps;
+    }
+
+    MergeStaticDetectionDebug(&merged.debug.static_detection, second.debug.static_detection);
+    MergeMotionContextDebug(&merged.debug.motion_context, second.debug.motion_context);
+    MergePolicyDecisionDebug(&merged.debug.policy_decision, second.debug.policy_decision);
+    MergeMeasurementDebug(&merged.debug.gnss_position, second.debug.gnss_position);
+    MergeMeasurementDebug(&merged.debug.gnss_velocity, second.debug.gnss_velocity);
+    MergeMeasurementDebug(&merged.debug.nhc_velocity, second.debug.nhc_velocity);
+    MergeMeasurementDebug(&merged.debug.gnss_course, second.debug.gnss_course);
+    MergeMeasurementDebug(&merged.debug.wheel_speed, second.debug.wheel_speed);
+    MergeForwardAccelDebug(&merged.debug.forward_accel_propagation, second.debug.forward_accel_propagation);
+    MergeMeasurementDebug(&merged.debug.static_zero_velocity, second.debug.static_zero_velocity);
+    MergeMeasurementDebug(&merged.debug.static_gyro_bias, second.debug.static_gyro_bias);
+    MergeMeasurementDebug(&merged.debug.static_tilt, second.debug.static_tilt);
+    return merged;
+}
+
+double YawFromQuaternion(const core::Quaternion& q) {
+    return std::atan2(
+        2.0 * (q.w * q.z + q.x * q.y),
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    );
+}
+
+std::pair<double, double> RollPitchFromQuaternion(const core::Quaternion& q) {
+    const double sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z);
+    const double cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+    const double roll_rad = std::atan2(sinr_cosp, cosr_cosp);
+
+    const double sinp = 2.0 * (q.w * q.y - q.z * q.x);
+    double pitch_rad = 0.0;
+    if (std::abs(sinp) >= 1.0) {
+        pitch_rad = std::copysign(3.14159265358979323846 / 2.0, sinp);
+    } else {
+        pitch_rad = std::asin(sinp);
+    }
+    return {roll_rad, pitch_rad};
+}
+
+}  // namespace
+
+RealtimeFusion::RealtimeFusion(RealtimeFusionConfig config)
+    : config_(config), filter_(config.filter) {}
+
+void RealtimeFusion::Reset() {
+    filter_.Reset();
+    latest_wheel_sample_ = {};
+    has_latest_wheel_sample_ = false;
+    last_output_ = {};
+}
+
+core::FusionOutput RealtimeFusion::ProcessImu(const core::ImuSample& imu_sample) {
+    auto merged = filter_.Predict(imu_sample);
+    if (has_latest_wheel_sample_ && config_.enable_nhc) {
+        merged = MergeResults(
+            merged,
+            filter_.UpdateNhcConstraint(imu_sample.timestamp_ms, latest_wheel_sample_, imu_sample)
+        );
+    }
+    if (has_latest_wheel_sample_ && config_.enable_static_constraint) {
+        merged = MergeResults(
+            merged,
+            filter_.UpdateStaticConstraint(imu_sample, latest_wheel_sample_)
+        );
+    }
+    last_output_ = BuildOutput(core::FusionInputKind::kImu, merged);
+    return last_output_;
+}
+
+core::FusionOutput RealtimeFusion::ProcessWheelSpeed(const core::WheelSpeedSample& wheel_sample) {
+    latest_wheel_sample_ = wheel_sample;
+    has_latest_wheel_sample_ = true;
+
+    core::ReplayStepResult result{};
+    if (config_.enable_wheel_speed_update) {
+        result = filter_.UpdateWheelSpeed(wheel_sample);
+    } else {
+        result.event_timestamp_ms = wheel_sample.timestamp_ms;
+        result.event_kind = core::ReplayEventKind::kWheelSpeed;
+        result.state = filter_.state();
+        result.note = "wheel-speed update disabled in realtime config";
+    }
+    last_output_ = BuildOutput(core::FusionInputKind::kWheelSpeed, result);
+    return last_output_;
+}
+
+core::FusionOutput RealtimeFusion::ProcessGnss(const core::LocalGnssMeasurement& gnss) {
+    core::ReplayStepResult result{};
+    if (config_.enable_gnss_position_update) {
+        result = filter_.UpdateGnssPosition(gnss);
+    } else {
+        result.event_timestamp_ms = gnss.timestamp_ms;
+        result.event_kind = core::ReplayEventKind::kGnssPosition;
+        result.state = filter_.state();
+        result.note = "gnss-position update disabled in realtime config";
+    }
+    last_output_ = BuildOutput(core::FusionInputKind::kGnssPosition, result);
+    return last_output_;
+}
+
+void RealtimeFusion::SetGnssAvailability(bool available, std::int64_t timestamp_ms) {
+    filter_.SetGnssAvailability(available, timestamp_ms);
+}
+
+core::NavSolution RealtimeFusion::current_solution() const {
+    return last_output_.solution;
+}
+
+core::FusionModeStatus RealtimeFusion::current_mode() const {
+    return last_output_.mode;
+}
+
+const nav::VehicleEskf3D& RealtimeFusion::filter() const {
+    return filter_;
+}
+
+core::FusionOutput RealtimeFusion::BuildOutput(
+    core::FusionInputKind input_kind,
+    const core::ReplayStepResult& step_result
+) const {
+    core::FusionOutput output{};
+    output.input_kind = input_kind;
+    output.flags = step_result.flags;
+    output.debug = step_result.debug;
+    output.note = step_result.note;
+
+    const auto& state = step_result.state;
+    output.solution.timestamp_ms = state.timestamp_ms;
+    output.solution.position_ned_m = state.position_ned_m;
+    output.solution.velocity_ned_mps = state.velocity_ned_mps;
+    output.solution.q_nb = state.q_nb;
+    const auto [roll_rad, pitch_rad] = RollPitchFromQuaternion(state.q_nb);
+    output.solution.roll_rad = roll_rad;
+    output.solution.pitch_rad = pitch_rad;
+    output.solution.yaw_rad = YawFromQuaternion(state.q_nb);
+    output.solution.forward_speed_mps = step_result.debug.current_forward_speed_mps;
+    output.solution.lateral_speed_mps = step_result.debug.current_lateral_speed_mps;
+    output.solution.vertical_speed_mps = step_result.debug.current_vertical_speed_mps;
+    output.solution.initialized = state.initialized;
+
+    output.mode.gnss_outage_active = step_result.debug.motion_context.gnss_outage_active;
+    output.mode.static_candidate = step_result.debug.motion_context.static_candidate;
+    output.mode.low_dynamic_tilt_candidate =
+        step_result.debug.motion_context.low_dynamic_tilt_candidate;
+    output.mode.high_dynamic_turn = step_result.debug.motion_context.high_dynamic_turn;
+    output.mode.nhc_outage_initial_hold_active =
+        step_result.debug.motion_context.nhc_outage_initial_hold_active;
+    output.mode.allow_nhc = step_result.debug.policy_decision.allow_nhc;
+    output.mode.allow_tilt_leveling = step_result.debug.policy_decision.allow_tilt_leveling;
+    return output;
+}
+
+}  // namespace ins_fusion::app
