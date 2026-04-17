@@ -373,6 +373,19 @@ def build_stable_replay_config(
     return config
 
 
+def build_stable_realtime_fusion_config() -> cpp.RealtimeFusionConfig:
+    """构建当前离线稳定主线对应的实时融合配置。"""
+
+    replay_config = build_stable_replay_config(enable_progress_log=False)
+    config = cpp.RealtimeFusionConfig()
+    config.filter = replay_config.filter
+    config.enable_gnss_position_update = replay_config.enable_gnss_position_update
+    config.enable_wheel_speed_update = replay_config.enable_wheel_speed_update
+    config.enable_nhc = replay_config.enable_nhc
+    config.enable_static_constraint = replay_config.enable_static_constraint
+    return config
+
+
 def describe_replay_config(config: cpp.ReplayRunnerConfig) -> str:
     """输出一行适合终端打印的配置摘要。"""
 

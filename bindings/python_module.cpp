@@ -16,6 +16,7 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
     using ins_fusion::app::ShortOutageWindowResult;
     using ins_fusion::core::FilterDebugRecord;
     using ins_fusion::core::FusionInputKind;
+    using ins_fusion::core::FusionHistory;
     using ins_fusion::core::FusionModeStatus;
     using ins_fusion::core::FusionOutput;
     using ins_fusion::core::GnssFix;
@@ -320,6 +321,10 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("flags", &FusionOutput::flags)
         .def_readwrite("debug", &FusionOutput::debug)
         .def_readwrite("note", &FusionOutput::note);
+
+    py::class_<FusionHistory>(module, "FusionHistory")
+        .def(py::init<>())
+        .def_readwrite("outputs", &FusionHistory::outputs);
 
     py::class_<ReplayDataset>(module, "ReplayDataset")
         .def(py::init<>())
@@ -986,5 +991,67 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         py::arg("replay_config") = ReplayRunnerConfig{},
         py::arg("evaluator_config") = ShortOutageEvaluatorConfig{},
         py::arg("enable_progress_log") = false
+    );
+
+    module.def(
+        "run_realtime_fusion_log_files",
+        [](const std::string& wheel_speed_log,
+           const std::string& imu_log,
+           const std::string& gnss_json_log,
+           const RealtimeFusionConfig& realtime_config,
+           bool enable_progress_log,
+           std::size_t progress_every_events) {
+            const auto dataset = ins_fusion::app::ReplayDatasetLoader::Load(
+                ins_fusion::app::ReplayLogPaths{
+                    wheel_speed_log,
+                    imu_log,
+                    gnss_json_log,
+                },
+                enable_progress_log
+            );
+
+            RealtimeFusion fusion(realtime_config);
+            FusionHistory history{};
+            history.outputs.reserve(dataset.events.size());
+
+            std::size_t processed_events = 0;
+            for (const auto& event : dataset.events) {
+                switch (event.kind) {
+                case ReplayEventKind::kImu:
+                    history.outputs.push_back(
+                        fusion.ProcessImu(std::get<ImuSample>(event.payload))
+                    );
+                    break;
+                case ReplayEventKind::kWheelSpeed:
+                    history.outputs.push_back(
+                        fusion.ProcessWheelSpeed(std::get<WheelSpeedSample>(event.payload))
+                    );
+                    break;
+                case ReplayEventKind::kGnssPosition:
+                    history.outputs.push_back(
+                        fusion.ProcessGnss(std::get<LocalGnssMeasurement>(event.payload))
+                    );
+                    break;
+                }
+                ++processed_events;
+                if (enable_progress_log &&
+                    progress_every_events > 0 &&
+                    processed_events % progress_every_events == 0) {
+                    py::print(
+                        "[run_realtime_fusion_log_files] processed",
+                        processed_events,
+                        "/",
+                        dataset.events.size()
+                    );
+                }
+            }
+            return history;
+        },
+        py::arg("wheel_speed_log"),
+        py::arg("imu_log"),
+        py::arg("gnss_json_log"),
+        py::arg("realtime_config") = RealtimeFusionConfig{},
+        py::arg("enable_progress_log") = false,
+        py::arg("progress_every_events") = 50000
     );
 }

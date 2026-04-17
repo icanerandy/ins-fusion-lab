@@ -270,4 +270,8 @@ struct FusionOutput {
     std::string note{};
 };
 
+struct FusionHistory {
+    std::vector<FusionOutput> outputs{};
+};
+
 }  // namespace ins_fusion::core
