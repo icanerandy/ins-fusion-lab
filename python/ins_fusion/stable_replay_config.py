@@ -112,6 +112,28 @@ def build_stable_replay_config(
             float(filter_config.gnss_position_alignment_min_satellites),
         )
     )
+    filter_config.enable_gnss_position_alignment_assist_without_course = env_flag(
+        "INS_FUSION_ENABLE_GNSS_POSITION_ALIGNMENT_ASSIST_WITHOUT_COURSE",
+        filter_config.enable_gnss_position_alignment_assist_without_course,
+    )
+    filter_config.gnss_position_alignment_without_course_min_speed_mps = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_WITHOUT_COURSE_MIN_SPEED_MPS",
+        filter_config.gnss_position_alignment_without_course_min_speed_mps,
+    )
+    filter_config.gnss_position_alignment_without_course_max_speed_mps = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_WITHOUT_COURSE_MAX_SPEED_MPS",
+        filter_config.gnss_position_alignment_without_course_max_speed_mps,
+    )
+    filter_config.gnss_position_alignment_without_course_min_consecutive_fixes = int(
+        env_float(
+            "INS_FUSION_GNSS_POSITION_ALIGNMENT_WITHOUT_COURSE_MIN_CONSECUTIVE_FIXES",
+            float(filter_config.gnss_position_alignment_without_course_min_consecutive_fixes),
+        )
+    )
+    filter_config.gnss_position_alignment_without_course_position_std_scale = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_WITHOUT_COURSE_POSITION_STD_SCALE",
+        filter_config.gnss_position_alignment_without_course_position_std_scale,
+    )
 
     # 这组三轴安装角来自当前这套日志上的已知稳定工作点。
     filter_config.imu_to_vehicle_roll_rad = math.radians(

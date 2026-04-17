@@ -1605,12 +1605,14 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
     }
 
     bool position_alignment_assist_active = false;
+    bool position_alignment_assist_without_course_active = false;
     if (config_.enable_gnss_position_alignment_assist &&
         !recovery_soft_start_position_active &&
         gnss.has_velocity &&
         gnss.hdop <= config_.gnss_position_alignment_max_hdop &&
         gnss.satellites_used >= config_.gnss_position_alignment_min_satellites) {
         const double position_innovation_norm_m = position_innovation.norm();
+        const double gnss_speed_mps = Norm(gnss.velocity_ned_mps);
 
         const Eigen::Matrix<double, 3, 1> velocity_innovation_preview =
             ToEigen(gnss.velocity_ned_mps) - ToEigen(state_.velocity_ned_mps);
@@ -1634,10 +1636,11 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
                 velocity_solver.solve(velocity_innovation_preview);
         }
 
-        const double gnss_speed_mps = Norm(gnss.velocity_ned_mps);
         double course_nis_preview = std::numeric_limits<double>::infinity();
-        if (gnss_speed_mps >= config_.gnss_course_update_speed_mps &&
-            gnss.hdop <= config_.gnss_course_max_hdop) {
+        const bool course_preview_available =
+            gnss_speed_mps >= config_.gnss_course_update_speed_mps &&
+            gnss.hdop <= config_.gnss_course_max_hdop;
+        if (course_preview_available) {
             const double measured_course_rad = NormalizeAngle(
                 std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
             );
@@ -1652,22 +1655,42 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
                 course_innovation * course_innovation / course_innovation_variance;
         }
 
-        const bool alignment_candidate =
+        const bool nominal_alignment_candidate =
             position_innovation_norm_m >= config_.gnss_position_alignment_innovation_threshold_m &&
             velocity_nis_preview <= config_.gnss_position_alignment_velocity_nis_threshold &&
+            course_preview_available &&
             course_nis_preview <= config_.gnss_position_alignment_course_nis_threshold;
 
-        if (alignment_candidate) {
+        const bool low_speed_alignment_candidate =
+            config_.enable_gnss_position_alignment_assist_without_course &&
+            position_innovation_norm_m >= config_.gnss_position_alignment_innovation_threshold_m &&
+            velocity_nis_preview <= config_.gnss_position_alignment_velocity_nis_threshold &&
+            !course_preview_available &&
+            gnss_speed_mps >= config_.gnss_position_alignment_without_course_min_speed_mps &&
+            gnss_speed_mps <= config_.gnss_position_alignment_without_course_max_speed_mps;
+
+        if (nominal_alignment_candidate || low_speed_alignment_candidate) {
             ++consecutive_gnss_position_alignment_candidates_;
         } else {
             ResetGnssPositionAlignmentAssistState();
         }
 
-        if (consecutive_gnss_position_alignment_candidates_ >=
-            config_.gnss_position_alignment_min_consecutive_fixes) {
+        if (nominal_alignment_candidate &&
+            consecutive_gnss_position_alignment_candidates_ >=
+                config_.gnss_position_alignment_min_consecutive_fixes) {
             position_alignment_assist_active = true;
             position_std_m *= std::clamp(
                 config_.gnss_position_alignment_position_std_scale,
+                1e-3,
+                1.0
+            );
+        } else if (low_speed_alignment_candidate &&
+                   consecutive_gnss_position_alignment_candidates_ >=
+                       config_.gnss_position_alignment_without_course_min_consecutive_fixes) {
+            position_alignment_assist_active = true;
+            position_alignment_assist_without_course_active = true;
+            position_std_m *= std::clamp(
+                config_.gnss_position_alignment_without_course_position_std_scale,
                 1e-3,
                 1.0
             );
@@ -1782,9 +1805,17 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
     }
     if (position_alignment_assist_active) {
         append_note(
-            "position alignment assist: shrink gnss position std x" +
+            std::string(position_alignment_assist_without_course_active
+                ? "position alignment assist (without course): shrink gnss position std x"
+                : "position alignment assist: shrink gnss position std x") +
             FormatFixed(
-                std::clamp(config_.gnss_position_alignment_position_std_scale, 1e-3, 1.0),
+                std::clamp(
+                    position_alignment_assist_without_course_active
+                        ? config_.gnss_position_alignment_without_course_position_std_scale
+                        : config_.gnss_position_alignment_position_std_scale,
+                    1e-3,
+                    1.0
+                ),
                 2
             ) +
             " after " +

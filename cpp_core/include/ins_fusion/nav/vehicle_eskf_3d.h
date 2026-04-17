@@ -363,6 +363,35 @@ struct VehicleEskf3DConfig {
     // 位置对齐增强要求的最少卫星数，默认 8。
     int gnss_position_alignment_min_satellites{8};
 
+    // 是否启用“低速 / 弱 course 条件下的 GNSS 位置对齐增强”，默认 true。
+    //
+    // 这一项专门针对另一类 worst case：
+    // - 位置创新已经持续很大
+    // - GNSS 速度方向也不算离谱
+    // - 但车速还没高到足够可靠地启用 course 伪航向约束
+    // - 结果原来的位置对齐增强因为“course 还不可用”而触发太晚
+    //
+    // 大白话：
+    // - 不是所有位置对齐增强都要等车开快了才开始
+    // - 对低速起步型窗口，也需要一个更保守但更早触发的版本
+    bool enable_gnss_position_alignment_assist_without_course{true};
+
+    // 低速位置对齐增强要求的最小 GNSS 速度，默认 1.0 m/s。
+    // 太低时更像静止 GNSS 抖动，不值得加力拉位置。
+    double gnss_position_alignment_without_course_min_speed_mps{1.0};
+
+    // 低速位置对齐增强适用的最大 GNSS 速度，默认 5.0 m/s。
+    // 再高就交给正常“带 course 一致性”的位置对齐增强逻辑。
+    double gnss_position_alignment_without_course_max_speed_mps{5.0};
+
+    // 低速位置对齐增强要求的连续 fix 数，默认 2。
+    // 比正常位置对齐增强更早触发，但也更容易误用，所以后面的权重会更保守。
+    int gnss_position_alignment_without_course_min_consecutive_fixes{2};
+
+    // 低速位置对齐增强的标准差缩放倍数，默认 0.55。
+    // 比正常位置对齐增强（0.35）更保守，避免低速阶段过猛硬拉。
+    double gnss_position_alignment_without_course_position_std_scale{0.55};
+
     // 是否在 GNSS 位置 / 速度更新时，保护 odo_scale 不被“协方差侧门”直接改写，默认 true。
     //
     // 这项保护是针对当前真实日志里一个非常具体的问题加的：

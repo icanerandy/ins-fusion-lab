@@ -358,6 +358,26 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             &VehicleEskf3DConfig::gnss_position_alignment_min_satellites
         )
         .def_readwrite(
+            "enable_gnss_position_alignment_assist_without_course",
+            &VehicleEskf3DConfig::enable_gnss_position_alignment_assist_without_course
+        )
+        .def_readwrite(
+            "gnss_position_alignment_without_course_min_speed_mps",
+            &VehicleEskf3DConfig::gnss_position_alignment_without_course_min_speed_mps
+        )
+        .def_readwrite(
+            "gnss_position_alignment_without_course_max_speed_mps",
+            &VehicleEskf3DConfig::gnss_position_alignment_without_course_max_speed_mps
+        )
+        .def_readwrite(
+            "gnss_position_alignment_without_course_min_consecutive_fixes",
+            &VehicleEskf3DConfig::gnss_position_alignment_without_course_min_consecutive_fixes
+        )
+        .def_readwrite(
+            "gnss_position_alignment_without_course_position_std_scale",
+            &VehicleEskf3DConfig::gnss_position_alignment_without_course_position_std_scale
+        )
+        .def_readwrite(
             "enable_gnss_odo_scale_protection",
             &VehicleEskf3DConfig::enable_gnss_odo_scale_protection
         )
