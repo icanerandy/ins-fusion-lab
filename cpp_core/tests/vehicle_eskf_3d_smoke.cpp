@@ -965,6 +965,9 @@ void TestGnssOutageEntryYawPrelockUsesLastHealthyCourse() {
     config.gnss_outage_entry_yaw_prelock_min_consecutive_fixes = 1;
     config.gnss_outage_entry_yaw_prelock_max_age_s = 2.0;
     config.gnss_outage_entry_yaw_prelock_std_rad = 3.0 * kPi / 180.0;
+    config.gnss_outage_entry_yaw_prelock_max_yaw_rate_radps = 1.0;
+    config.gnss_outage_entry_yaw_prelock_max_lateral_accel_mps2 = 5.0;
+    config.gnss_outage_entry_yaw_prelock_hard_lock_max_yaw_error_rad = 30.0 * kPi / 180.0;
     config.max_prediction_dt_s = 1.0;
 
     VehicleEskf3D filter{config};
@@ -1013,7 +1016,7 @@ void TestGnssOutageEntryYawPrelockUsesLastHealthyCourse() {
         "outage entry yaw pre-lock should pull yaw back to the last healthy GNSS course"
     );
     Require(
-        outage_result.note.find("outage-entry yaw pre-lock") != std::string::npos,
+        outage_result.note.find("outage-entry yaw pre-lock (hard-lock)") != std::string::npos,
         "outage entry yaw pre-lock should explain itself in the GNSS outage note"
     );
     Require(
@@ -1022,6 +1025,68 @@ void TestGnssOutageEntryYawPrelockUsesLastHealthyCourse() {
                 config.gnss_outage_entry_yaw_prelock_std_rad +
                 1e-9,
         "outage entry yaw pre-lock should tighten yaw covariance"
+    );
+}
+
+void TestGnssOutageEntryYawPrelockSkipsHighDynamicTurn() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_outage_entry_yaw_prelock = true;
+    config.gnss_outage_entry_yaw_prelock_min_consecutive_fixes = 1;
+    config.gnss_outage_entry_yaw_prelock_max_age_s = 2.0;
+    config.gnss_outage_entry_yaw_prelock_max_yaw_rate_radps = 0.03;
+    config.max_prediction_dt_s = 1.0;
+
+    VehicleEskf3D filter{config};
+
+    LocalGnssMeasurement init_fix{};
+    init_fix.timestamp_ms = 0;
+    init_fix.useful = true;
+    init_fix.has_position = true;
+    init_fix.has_velocity = true;
+    init_fix.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    init_fix.velocity_ned_mps = Vector3{10.0, 0.0, 0.0};
+    init_fix.hdop = 1.0;
+    init_fix.satellites_used = 12;
+    filter.UpdateGnssPosition(init_fix);
+
+    LocalGnssMeasurement healthy_course_fix = init_fix;
+    healthy_course_fix.timestamp_ms = 1000;
+    healthy_course_fix.position_ned_m = Vector3{10.0, 0.0, 0.0};
+    filter.UpdateGnssPosition(healthy_course_fix);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1500;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.3};
+    imu.accel_mps2 = Vector3{0.0, 1.0, -config.gravity_mps2};
+    const auto predicted = filter.Predict(imu);
+    const double yaw_before = YawFromQuaternion(predicted.state.q_nb);
+
+    LocalGnssMeasurement invalid_fix{};
+    invalid_fix.timestamp_ms = 1600;
+    invalid_fix.useful = false;
+    invalid_fix.has_position = false;
+    const auto outage_result = filter.UpdateGnssPosition(invalid_fix);
+    const double yaw_after = YawFromQuaternion(outage_result.state.q_nb);
+
+    Require(
+        outage_result.note.find("outage-entry yaw pre-lock") == std::string::npos,
+        "high-dynamic turn should block outage entry yaw pre-lock"
+    );
+    Require(
+        std::abs(NormalizeAngle(yaw_after - yaw_before)) < 1e-6,
+        "when pre-lock is blocked, yaw should stay unchanged at outage entry"
     );
 }
 
@@ -1752,6 +1817,7 @@ int main() {
         TestGnssPositionAlignmentAssistStrengthensLargeConsistentOffsetCorrection();
         TestGnssPositionAlignmentAssistWithoutCourseTriggersAtLowSpeed();
         TestGnssOutageEntryYawPrelockUsesLastHealthyCourse();
+        TestGnssOutageEntryYawPrelockSkipsHighDynamicTurn();
         TestGnssRecoveryConfidenceReleaseCanUnlockVelocityAndCourse();
         TestNhcAdaptiveNoiseRelaxesHighTurnConstraint();
         TestNhcMotionGateSkipsHighTurnConstraint();

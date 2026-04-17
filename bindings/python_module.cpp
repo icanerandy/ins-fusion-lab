@@ -466,6 +466,34 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_std_rad
         )
         .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_max_yaw_rate_radps",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_max_yaw_rate_radps
+        )
+        .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_max_lateral_accel_mps2",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_max_lateral_accel_mps2
+        )
+        .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_max_course_delta_rad",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_max_course_delta_rad
+        )
+        .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_max_course_innovation_rad",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_max_course_innovation_rad
+        )
+        .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_hard_lock_max_yaw_error_rad",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_hard_lock_max_yaw_error_rad
+        )
+        .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_blend_max_yaw_error_rad",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_blend_max_yaw_error_rad
+        )
+        .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_blend_alpha",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_blend_alpha
+        )
+        .def_readwrite(
             "enable_gnss_recovery_warmup",
             &VehicleEskf3DConfig::enable_gnss_recovery_warmup
         )

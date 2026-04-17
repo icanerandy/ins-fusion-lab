@@ -592,6 +592,8 @@ void VehicleEskf3D::Reset() {
     body_lateral_speed_mps_ = 0.0;
     body_vertical_speed_mps_ = 0.0;
     last_body_angular_rate_radps_.setZero();
+    last_body_motion_timestamp_ms_ = 0;
+    last_body_lateral_accel_mps2_ = 0.0;
     gnss_outage_active_ = false;
     gnss_outage_start_timestamp_ms_ = 0;
     last_effective_gnss_timestamp_ms_ = 0;
@@ -612,6 +614,8 @@ void VehicleEskf3D::Initialize(const core::NominalState3D& initial_state) {
     }
     SyncBodyVelocityFromNominal();
     last_body_angular_rate_radps_.setZero();
+    last_body_motion_timestamp_ms_ = state_.timestamp_ms;
+    last_body_lateral_accel_mps2_ = 0.0;
     gnss_outage_active_ = false;
     gnss_outage_start_timestamp_ms_ = 0;
     last_effective_gnss_timestamp_ms_ = state_.timestamp_ms;
@@ -661,6 +665,8 @@ core::ReplayStepResult VehicleEskf3D::Predict(const core::ImuSample& imu_sample)
     result.debug.imu_body_gyro_radps = imu_body_sample.gyro_radps;
     result.debug.imu_body_accel_mps2 = imu_body_sample.accel_mps2;
     last_body_angular_rate_radps_ = CorrectedBodyAngularRateRadps(imu_body_sample);
+    last_body_motion_timestamp_ms_ = imu_sample.timestamp_ms;
+    last_body_lateral_accel_mps2_ = imu_body_sample.accel_mps2.y;
     const MotionContext motion_context = BuildMotionContext(
         imu_sample.timestamp_ms,
         imu_body_sample,
@@ -1407,7 +1413,11 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
 
             result.flags.gnss_course_applied = true;
             result.debug.gnss_course.accepted = true;
-            UpdateGnssHealthyCourseReference(gnss.timestamp_ms, measured_course_rad);
+            UpdateGnssHealthyCourseReference(
+                gnss.timestamp_ms,
+                measured_course_rad,
+                innovation
+            );
             append_note("apply gnss course pseudo-heading update (yaw-only)");
             return;
         }
@@ -1452,7 +1462,11 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         ApplyErrorCorrection(dx_course);
         result.flags.gnss_course_applied = true;
         result.debug.gnss_course.accepted = true;
-        UpdateGnssHealthyCourseReference(gnss.timestamp_ms, measured_course_rad);
+        UpdateGnssHealthyCourseReference(
+            gnss.timestamp_ms,
+            measured_course_rad,
+            innovation
+        );
         append_note("apply gnss course pseudo-heading update");
     };
 
@@ -1460,11 +1474,13 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         ResetGnssRecoveryWarmupState();
         consecutive_gnss_reacquire_candidates_ = 0;
         ResetGnssPositionAlignmentAssistState();
-        const bool prelock_applied = MarkGnssOutageStart(gnss.timestamp_ms);
+        const GnssOutageYawPrelockMode prelock_mode = MarkGnssOutageStart(gnss.timestamp_ms);
         result.flags.measurement_rejected = true;
         result.note = "skip gnss position update: unusable fix";
-        if (prelock_applied) {
-            append_note("apply gnss outage-entry yaw pre-lock");
+        if (prelock_mode == GnssOutageYawPrelockMode::kHardLock) {
+            append_note("apply gnss outage-entry yaw pre-lock (hard-lock)");
+        } else if (prelock_mode == GnssOutageYawPrelockMode::kBlend) {
+            append_note("apply gnss outage-entry yaw pre-lock (blend)");
         }
         FinalizeDebugRecord(&result, gnss.timestamp_ms, core::ReplayEventKind::kGnssPosition);
         return result;
@@ -1531,7 +1547,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             consecutive_gnss_reacquire_candidates_ = 0;
         }
         ResetGnssPositionAlignmentAssistState();
-        const bool prelock_applied = MarkGnssOutageStart(gnss.timestamp_ms);
+        const GnssOutageYawPrelockMode prelock_mode = MarkGnssOutageStart(gnss.timestamp_ms);
 
         // 注意：恢复预热阶段不能放开 course 伪航向更新。
         //
@@ -1555,8 +1571,10 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             ", sats=" +
             std::to_string(gnss.satellites_used) +
             ")";
-        if (prelock_applied) {
-            append_note("apply gnss outage-entry yaw pre-lock");
+        if (prelock_mode == GnssOutageYawPrelockMode::kHardLock) {
+            append_note("apply gnss outage-entry yaw pre-lock (hard-lock)");
+        } else if (prelock_mode == GnssOutageYawPrelockMode::kBlend) {
+            append_note("apply gnss outage-entry yaw pre-lock (blend)");
         }
 
         if (state_.timestamp_ms < gnss.timestamp_ms) {
@@ -2507,6 +2525,8 @@ void VehicleEskf3D::ResetGnssHealthyCourseReferenceState() {
     consecutive_gnss_healthy_course_reference_fixes_ = 0;
     has_recent_gnss_healthy_course_reference_ = false;
     last_gnss_healthy_course_rad_ = 0.0;
+    last_gnss_healthy_course_delta_abs_rad_ = 0.0;
+    last_gnss_healthy_course_innovation_abs_rad_ = 0.0;
     last_gnss_healthy_course_timestamp_ms_ = 0;
 }
 
@@ -2524,51 +2544,106 @@ void VehicleEskf3D::ResetGnssRecoveryWarmupState() {
     last_gnss_fix_useful_ = false;
 }
 
-bool VehicleEskf3D::ApplyGnssOutageEntryYawPrelock(std::int64_t timestamp_ms) {
+VehicleEskf3D::GnssOutageYawPrelockMode VehicleEskf3D::ApplyGnssOutageEntryYawPrelock(
+    std::int64_t timestamp_ms
+) {
     if (!config_.enable_gnss_outage_entry_yaw_prelock ||
         !has_recent_gnss_healthy_course_reference_ ||
         !state_.initialized) {
-        return false;
+        return GnssOutageYawPrelockMode::kNone;
     }
 
     if (consecutive_gnss_healthy_course_reference_fixes_ <
         config_.gnss_outage_entry_yaw_prelock_min_consecutive_fixes) {
-        return false;
+        return GnssOutageYawPrelockMode::kNone;
     }
 
     const double age_s =
         std::max(0.0, static_cast<double>(timestamp_ms - last_gnss_healthy_course_timestamp_ms_) * 1e-3);
     if (age_s > config_.gnss_outage_entry_yaw_prelock_max_age_s) {
-        return false;
+        return GnssOutageYawPrelockMode::kNone;
     }
 
-    state_.q_nb = ReplaceYawPreserveTilt(state_.q_nb, last_gnss_healthy_course_rad_);
+    if (last_body_motion_timestamp_ms_ > 0) {
+        const double motion_age_s = std::max(
+            0.0,
+            static_cast<double>(timestamp_ms - last_body_motion_timestamp_ms_) * 1e-3
+        );
+        if (motion_age_s <= 0.5) {
+            if (std::abs(last_body_angular_rate_radps_.z()) >
+                    config_.gnss_outage_entry_yaw_prelock_max_yaw_rate_radps ||
+                std::abs(last_body_lateral_accel_mps2_) >
+                    config_.gnss_outage_entry_yaw_prelock_max_lateral_accel_mps2) {
+                return GnssOutageYawPrelockMode::kNone;
+            }
+        }
+    }
+
+    if (last_gnss_healthy_course_delta_abs_rad_ >
+            config_.gnss_outage_entry_yaw_prelock_max_course_delta_rad ||
+        last_gnss_healthy_course_innovation_abs_rad_ >
+            config_.gnss_outage_entry_yaw_prelock_max_course_innovation_rad) {
+        return GnssOutageYawPrelockMode::kNone;
+    }
+
+    const double current_yaw_rad = YawFromQuaternion(state_.q_nb);
+    const double yaw_error_rad =
+        NormalizeAngle(last_gnss_healthy_course_rad_ - current_yaw_rad);
+    double corrected_yaw_rad = current_yaw_rad;
+    GnssOutageYawPrelockMode mode = GnssOutageYawPrelockMode::kNone;
+
+    if (std::abs(yaw_error_rad) <=
+        config_.gnss_outage_entry_yaw_prelock_hard_lock_max_yaw_error_rad) {
+        corrected_yaw_rad = last_gnss_healthy_course_rad_;
+        mode = GnssOutageYawPrelockMode::kHardLock;
+    } else if (std::abs(yaw_error_rad) <=
+               config_.gnss_outage_entry_yaw_prelock_blend_max_yaw_error_rad) {
+        corrected_yaw_rad = NormalizeAngle(
+            current_yaw_rad +
+            std::clamp(config_.gnss_outage_entry_yaw_prelock_blend_alpha, 0.0, 1.0) * yaw_error_rad
+        );
+        mode = GnssOutageYawPrelockMode::kBlend;
+    } else {
+        return GnssOutageYawPrelockMode::kNone;
+    }
+
+    state_.q_nb = ReplaceYawPreserveTilt(state_.q_nb, corrected_yaw_rad);
     const double prelock_variance =
         config_.gnss_outage_entry_yaw_prelock_std_rad *
         config_.gnss_outage_entry_yaw_prelock_std_rad;
     covariance_(kThetaZ, kThetaZ) = std::min(covariance_(kThetaZ, kThetaZ), prelock_variance);
     SyncBodyVelocityFromNominal();
-    return true;
+    return mode;
 }
 
 void VehicleEskf3D::UpdateGnssHealthyCourseReference(
     std::int64_t timestamp_ms,
-    double course_rad
+    double course_rad,
+    double course_innovation_rad
 ) {
+    if (has_recent_gnss_healthy_course_reference_) {
+        last_gnss_healthy_course_delta_abs_rad_ =
+            std::abs(NormalizeAngle(course_rad - last_gnss_healthy_course_rad_));
+    } else {
+        last_gnss_healthy_course_delta_abs_rad_ = 0.0;
+    }
     ++consecutive_gnss_healthy_course_reference_fixes_;
     has_recent_gnss_healthy_course_reference_ = true;
     last_gnss_healthy_course_rad_ = course_rad;
+    last_gnss_healthy_course_innovation_abs_rad_ = std::abs(course_innovation_rad);
     last_gnss_healthy_course_timestamp_ms_ = timestamp_ms;
 }
 
-bool VehicleEskf3D::MarkGnssOutageStart(std::int64_t timestamp_ms) {
-    bool prelock_applied = false;
+VehicleEskf3D::GnssOutageYawPrelockMode VehicleEskf3D::MarkGnssOutageStart(
+    std::int64_t timestamp_ms
+) {
+    GnssOutageYawPrelockMode prelock_mode = GnssOutageYawPrelockMode::kNone;
     if (!gnss_outage_active_) {
-        prelock_applied = ApplyGnssOutageEntryYawPrelock(timestamp_ms);
+        prelock_mode = ApplyGnssOutageEntryYawPrelock(timestamp_ms);
         gnss_outage_active_ = true;
         gnss_outage_start_timestamp_ms_ = timestamp_ms;
     }
-    return prelock_applied;
+    return prelock_mode;
 }
 
 void VehicleEskf3D::ClearGnssOutage(std::int64_t timestamp_ms) {

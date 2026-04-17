@@ -681,6 +681,39 @@ struct VehicleEskf3DConfig {
     // 含义不是“绝对真值”，而是把 yaw 方差收紧到一个更接近刚用高质量 course 扶正后的现实量级。
     double gnss_outage_entry_yaw_prelock_std_rad{5.0 * 3.14159265358979323846 / 180.0};
 
+    // 触发 pre-lock 所允许的最大车体系 yaw rate，默认 0.03 rad/s。
+    // 如果车还在明显转弯，就不适合把最后一个 course 当成“入口瞬间真 heading”。
+    double gnss_outage_entry_yaw_prelock_max_yaw_rate_radps{0.03};
+
+    // 触发 pre-lock 所允许的最大车体系横向加速度，默认 0.30 m/s^2。
+    double gnss_outage_entry_yaw_prelock_max_lateral_accel_mps2{0.30};
+
+    // 触发 pre-lock 所允许的最大相邻健康 course 变化量，默认 3 deg。
+    // 用来排除“最后几帧 course 自己就在抖”这种情况。
+    double gnss_outage_entry_yaw_prelock_max_course_delta_rad{
+        3.0 * 3.14159265358979323846 / 180.0
+    };
+
+    // 触发 pre-lock 所允许的最大最后一帧 course 创新，默认 5 deg。
+    // 如果 GNSS course 和当前 yaw 自己都严重冲突，就不适合直接拿来做入口预锁定。
+    double gnss_outage_entry_yaw_prelock_max_course_innovation_rad{
+        5.0 * 3.14159265358979323846 / 180.0
+    };
+
+    // 当前 yaw 与最后健康 course 的误差不超过这个阈值时，允许硬锁，默认 5 deg。
+    double gnss_outage_entry_yaw_prelock_hard_lock_max_yaw_error_rad{
+        5.0 * 3.14159265358979323846 / 180.0
+    };
+
+    // 当前 yaw 与最后健康 course 的误差超过硬锁阈值，但不超过这个阈值时，允许做部分 blend，默认 20 deg。
+    double gnss_outage_entry_yaw_prelock_blend_max_yaw_error_rad{
+        20.0 * 3.14159265358979323846 / 180.0
+    };
+
+    // 当只满足“可 blend，不宜硬锁”时，对 course 施加的 blend 系数，默认 0.5。
+    // 0 表示完全不信 course，1 表示等价于直接硬锁。
+    double gnss_outage_entry_yaw_prelock_blend_alpha{0.5};
+
     // 是否启用“GNSS 恢复预热”门控，默认 true。
     // 这是本轮新增的工程保护：
     // 1. 一长段 useful=false 之后，第一帧 useful=true 往往还处在恢复边缘
@@ -982,6 +1015,12 @@ private:
         double nhc_vertical_noise_scale{1.0};
     };
 
+    enum class GnssOutageYawPrelockMode : int {
+        kNone = 0,
+        kHardLock = 1,
+        kBlend = 2,
+    };
+
     void ResetCovariance();
     void PropagateCovariance(double dt_s);
     void ApplyErrorCorrection(const ErrorVector& dx);
@@ -992,10 +1031,14 @@ private:
     bool IsGnssRecoveryStableFix(const core::LocalGnssMeasurement& gnss) const;
     bool IsGnssReacquisitionCandidate(const core::LocalGnssMeasurement& gnss) const;
     void ApplyGnssReacquisitionReset(const core::LocalGnssMeasurement& gnss);
-    bool MarkGnssOutageStart(std::int64_t timestamp_ms);
+    GnssOutageYawPrelockMode MarkGnssOutageStart(std::int64_t timestamp_ms);
     void ClearGnssOutage(std::int64_t timestamp_ms);
-    bool ApplyGnssOutageEntryYawPrelock(std::int64_t timestamp_ms);
-    void UpdateGnssHealthyCourseReference(std::int64_t timestamp_ms, double course_rad);
+    GnssOutageYawPrelockMode ApplyGnssOutageEntryYawPrelock(std::int64_t timestamp_ms);
+    void UpdateGnssHealthyCourseReference(
+        std::int64_t timestamp_ms,
+        double course_rad,
+        double course_innovation_rad
+    );
     [[nodiscard]] double CurrentGnssOutageDurationS(std::int64_t timestamp_ms) const;
     [[nodiscard]] core::ImuSample TransformImuSampleToVehicleFrame(
         const core::ImuSample& imu_sample
@@ -1051,11 +1094,15 @@ private:
     bool last_gnss_fix_useful_{false};
     bool has_recent_gnss_healthy_course_reference_{false};
     double last_gnss_healthy_course_rad_{0.0};
+    double last_gnss_healthy_course_delta_abs_rad_{0.0};
+    double last_gnss_healthy_course_innovation_abs_rad_{0.0};
     bool gnss_outage_active_{false};
     std::int64_t last_gnss_healthy_course_timestamp_ms_{0};
     std::int64_t gnss_outage_start_timestamp_ms_{0};
     std::int64_t last_effective_gnss_timestamp_ms_{0};
     std::int64_t last_nhc_attempt_timestamp_ms_{0};
+    std::int64_t last_body_motion_timestamp_ms_{0};
+    double last_body_lateral_accel_mps2_{0.0};
 };
 
 }  // namespace ins_fusion::nav

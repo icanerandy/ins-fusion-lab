@@ -154,6 +154,42 @@ def build_stable_replay_config(
             math.degrees(filter_config.gnss_outage_entry_yaw_prelock_std_rad),
         )
     )
+    filter_config.gnss_outage_entry_yaw_prelock_max_yaw_rate_radps = env_float(
+        "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_MAX_YAW_RATE_RADPS",
+        filter_config.gnss_outage_entry_yaw_prelock_max_yaw_rate_radps,
+    )
+    filter_config.gnss_outage_entry_yaw_prelock_max_lateral_accel_mps2 = env_float(
+        "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_MAX_LATERAL_ACCEL_MPS2",
+        filter_config.gnss_outage_entry_yaw_prelock_max_lateral_accel_mps2,
+    )
+    filter_config.gnss_outage_entry_yaw_prelock_max_course_delta_rad = math.radians(
+        env_float(
+            "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_MAX_COURSE_DELTA_DEG",
+            math.degrees(filter_config.gnss_outage_entry_yaw_prelock_max_course_delta_rad),
+        )
+    )
+    filter_config.gnss_outage_entry_yaw_prelock_max_course_innovation_rad = math.radians(
+        env_float(
+            "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_MAX_COURSE_INNOVATION_DEG",
+            math.degrees(filter_config.gnss_outage_entry_yaw_prelock_max_course_innovation_rad),
+        )
+    )
+    filter_config.gnss_outage_entry_yaw_prelock_hard_lock_max_yaw_error_rad = math.radians(
+        env_float(
+            "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_HARD_LOCK_MAX_YAW_ERROR_DEG",
+            math.degrees(filter_config.gnss_outage_entry_yaw_prelock_hard_lock_max_yaw_error_rad),
+        )
+    )
+    filter_config.gnss_outage_entry_yaw_prelock_blend_max_yaw_error_rad = math.radians(
+        env_float(
+            "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_BLEND_MAX_YAW_ERROR_DEG",
+            math.degrees(filter_config.gnss_outage_entry_yaw_prelock_blend_max_yaw_error_rad),
+        )
+    )
+    filter_config.gnss_outage_entry_yaw_prelock_blend_alpha = env_float(
+        "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_BLEND_ALPHA",
+        filter_config.gnss_outage_entry_yaw_prelock_blend_alpha,
+    )
 
     # 这组三轴安装角来自当前这套日志上的已知稳定工作点。
     filter_config.imu_to_vehicle_roll_rad = math.radians(
