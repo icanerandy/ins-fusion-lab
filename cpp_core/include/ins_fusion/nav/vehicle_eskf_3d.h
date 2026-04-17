@@ -659,6 +659,28 @@ struct VehicleEskf3DConfig {
     // HDOP 明显偏大时，即便位置还能勉强用，也不一定适合拿 course 去修 yaw。
     double gnss_course_max_hdop{1.5};
 
+    // 是否启用“GNSS 失效入口 yaw 预锁定”，默认 true。
+    //
+    // 这一步专门针对“进隧道前最后几帧 yaw 还差一点，但马上就要失去外部方向参考”的窗口：
+    // - 只要最近几帧高质量 GNSS course 连续健康
+    // - 一旦 GNSS 正式进入 outage
+    // - 就把 yaw 再对到最后一个健康 course，并把 yaw 方差收紧到更现实的量级
+    //
+    // 大白话：
+    // - 进隧道前再把车头方向扶正一下
+    // - 别带着半歪的 yaw 进纯 DR
+    bool enable_gnss_outage_entry_yaw_prelock{true};
+
+    // 触发 outage 入口 yaw 预锁定所需的最少连续健康 course fix 数，默认 2。
+    int gnss_outage_entry_yaw_prelock_min_consecutive_fixes{2};
+
+    // 触发 outage 入口 yaw 预锁定时，最后一个健康 course 到 outage 起点允许的最大时间间隔，默认 1.5 s。
+    double gnss_outage_entry_yaw_prelock_max_age_s{1.5};
+
+    // outage 入口 yaw 预锁定后的最小 yaw 标准差，默认 5 deg。
+    // 含义不是“绝对真值”，而是把 yaw 方差收紧到一个更接近刚用高质量 course 扶正后的现实量级。
+    double gnss_outage_entry_yaw_prelock_std_rad{5.0 * 3.14159265358979323846 / 180.0};
+
     // 是否启用“GNSS 恢复预热”门控，默认 true。
     // 这是本轮新增的工程保护：
     // 1. 一长段 useful=false 之后，第一帧 useful=true 往往还处在恢复边缘
@@ -753,6 +775,39 @@ struct VehicleEskf3DConfig {
     // - 第一帧恢复点若位置 NIS 很低，就允许 velocity / course 直接跟进
     // - 只有那些“虽然过门了，但不算特别稳”的恢复点，才继续慢半拍
     double gnss_recovery_release_velocity_course_position_nis_threshold{4.0};
+
+    // 是否启用“GNSS 恢复一致性分数”来提前放开 velocity / course，默认 true。
+    //
+    // 当前恢复逻辑里已经有一条简单规则：
+    // - 如果位置 NIS 很低，就提前放开 velocity / course
+    //
+    // 但这条规则仍然偏单一，因为有些窗口里：
+    // - 位置 NIS 不算特别低
+    // - 可速度和航向却已经和当前状态很一致
+    //
+    // 这种情况下，继续把 velocity/course 死死按住，往往会让恢复过程比需要的更慢。
+    bool enable_gnss_recovery_confidence_release{true};
+
+    // 恢复一致性分数里，位置 NIS 的通过阈值，默认 10。
+    double gnss_recovery_confidence_position_nis_threshold{10.0};
+
+    // 恢复一致性分数里，速度 NIS 的通过阈值，默认 1。
+    double gnss_recovery_confidence_velocity_nis_threshold{1.0};
+
+    // 恢复一致性分数里，course NIS 的通过阈值，默认 1。
+    double gnss_recovery_confidence_course_nis_threshold{1.0};
+
+    // 恢复一致性分数要求的最大 HDOP，默认 2.0。
+    double gnss_recovery_confidence_max_hdop{2.0};
+
+    // 恢复一致性分数要求的最少卫星数，默认 8。
+    int gnss_recovery_confidence_min_satellites{8};
+
+    // 提前放开 GNSS velocity 所需的一致性分数，默认 3。
+    int gnss_recovery_confidence_release_velocity_min_score{3};
+
+    // 提前放开 GNSS course 所需的一致性分数，默认 4。
+    int gnss_recovery_confidence_release_course_min_score{4};
 
     // NHC 启用的最低前向速度，默认 1.5 m/s。
     // 车速太低时，侧向速度近似 0 这个约束对 yaw 的信息量很弱，
@@ -930,14 +985,17 @@ private:
     void ResetCovariance();
     void PropagateCovariance(double dt_s);
     void ApplyErrorCorrection(const ErrorVector& dx);
+    void ResetGnssHealthyCourseReferenceState();
     void ResetGnssReacquisitionCounters();
     void ResetGnssPositionAlignmentAssistState();
     void ResetGnssRecoveryWarmupState();
     bool IsGnssRecoveryStableFix(const core::LocalGnssMeasurement& gnss) const;
     bool IsGnssReacquisitionCandidate(const core::LocalGnssMeasurement& gnss) const;
     void ApplyGnssReacquisitionReset(const core::LocalGnssMeasurement& gnss);
-    void MarkGnssOutageStart(std::int64_t timestamp_ms);
+    bool MarkGnssOutageStart(std::int64_t timestamp_ms);
     void ClearGnssOutage(std::int64_t timestamp_ms);
+    bool ApplyGnssOutageEntryYawPrelock(std::int64_t timestamp_ms);
+    void UpdateGnssHealthyCourseReference(std::int64_t timestamp_ms, double course_rad);
     [[nodiscard]] double CurrentGnssOutageDurationS(std::int64_t timestamp_ms) const;
     [[nodiscard]] core::ImuSample TransformImuSampleToVehicleFrame(
         const core::ImuSample& imu_sample
@@ -989,8 +1047,12 @@ private:
     int consecutive_gnss_reacquire_candidates_{0};
     int consecutive_gnss_position_alignment_candidates_{0};
     int consecutive_gnss_recovery_stable_fixes_{0};
+    int consecutive_gnss_healthy_course_reference_fixes_{0};
     bool last_gnss_fix_useful_{false};
+    bool has_recent_gnss_healthy_course_reference_{false};
+    double last_gnss_healthy_course_rad_{0.0};
     bool gnss_outage_active_{false};
+    std::int64_t last_gnss_healthy_course_timestamp_ms_{0};
     std::int64_t gnss_outage_start_timestamp_ms_{0};
     std::int64_t last_effective_gnss_timestamp_ms_{0};
     std::int64_t last_nhc_attempt_timestamp_ms_{0};

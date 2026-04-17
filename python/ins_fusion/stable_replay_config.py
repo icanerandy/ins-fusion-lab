@@ -134,6 +134,26 @@ def build_stable_replay_config(
         "INS_FUSION_GNSS_POSITION_ALIGNMENT_WITHOUT_COURSE_POSITION_STD_SCALE",
         filter_config.gnss_position_alignment_without_course_position_std_scale,
     )
+    filter_config.enable_gnss_outage_entry_yaw_prelock = env_flag(
+        "INS_FUSION_ENABLE_GNSS_OUTAGE_ENTRY_YAW_PRELOCK",
+        filter_config.enable_gnss_outage_entry_yaw_prelock,
+    )
+    filter_config.gnss_outage_entry_yaw_prelock_min_consecutive_fixes = int(
+        env_float(
+            "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_MIN_CONSECUTIVE_FIXES",
+            float(filter_config.gnss_outage_entry_yaw_prelock_min_consecutive_fixes),
+        )
+    )
+    filter_config.gnss_outage_entry_yaw_prelock_max_age_s = env_float(
+        "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_MAX_AGE_S",
+        filter_config.gnss_outage_entry_yaw_prelock_max_age_s,
+    )
+    filter_config.gnss_outage_entry_yaw_prelock_std_rad = math.radians(
+        env_float(
+            "INS_FUSION_GNSS_OUTAGE_ENTRY_YAW_PRELOCK_STD_DEG",
+            math.degrees(filter_config.gnss_outage_entry_yaw_prelock_std_rad),
+        )
+    )
 
     # 这组三轴安装角来自当前这套日志上的已知稳定工作点。
     filter_config.imu_to_vehicle_roll_rad = math.radians(
@@ -240,6 +260,44 @@ def build_stable_replay_config(
     filter_config.enable_static_tilt_hard_reset = env_flag(
         "INS_FUSION_ENABLE_STATIC_TILT_HARD_RESET",
         filter_config.enable_static_tilt_hard_reset,
+    )
+    filter_config.enable_gnss_recovery_confidence_release = env_flag(
+        "INS_FUSION_ENABLE_GNSS_RECOVERY_CONFIDENCE_RELEASE",
+        filter_config.enable_gnss_recovery_confidence_release,
+    )
+    filter_config.gnss_recovery_confidence_position_nis_threshold = env_float(
+        "INS_FUSION_GNSS_RECOVERY_CONFIDENCE_POSITION_NIS_THRESHOLD",
+        filter_config.gnss_recovery_confidence_position_nis_threshold,
+    )
+    filter_config.gnss_recovery_confidence_velocity_nis_threshold = env_float(
+        "INS_FUSION_GNSS_RECOVERY_CONFIDENCE_VELOCITY_NIS_THRESHOLD",
+        filter_config.gnss_recovery_confidence_velocity_nis_threshold,
+    )
+    filter_config.gnss_recovery_confidence_course_nis_threshold = env_float(
+        "INS_FUSION_GNSS_RECOVERY_CONFIDENCE_COURSE_NIS_THRESHOLD",
+        filter_config.gnss_recovery_confidence_course_nis_threshold,
+    )
+    filter_config.gnss_recovery_confidence_max_hdop = env_float(
+        "INS_FUSION_GNSS_RECOVERY_CONFIDENCE_MAX_HDOP",
+        filter_config.gnss_recovery_confidence_max_hdop,
+    )
+    filter_config.gnss_recovery_confidence_min_satellites = int(
+        env_float(
+            "INS_FUSION_GNSS_RECOVERY_CONFIDENCE_MIN_SATELLITES",
+            float(filter_config.gnss_recovery_confidence_min_satellites),
+        )
+    )
+    filter_config.gnss_recovery_confidence_release_velocity_min_score = int(
+        env_float(
+            "INS_FUSION_GNSS_RECOVERY_CONFIDENCE_RELEASE_VELOCITY_MIN_SCORE",
+            float(filter_config.gnss_recovery_confidence_release_velocity_min_score),
+        )
+    )
+    filter_config.gnss_recovery_confidence_release_course_min_score = int(
+        env_float(
+            "INS_FUSION_GNSS_RECOVERY_CONFIDENCE_RELEASE_COURSE_MIN_SCORE",
+            float(filter_config.gnss_recovery_confidence_release_course_min_score),
+        )
     )
 
     return config

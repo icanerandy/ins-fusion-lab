@@ -580,6 +580,7 @@ void TestGnssRecoverySoftStartHoldsVelocityAndCourse() {
     config.gnss_recovery_first_fix_position_std_scale = 3.0;
     config.gnss_recovery_velocity_hold_fix_count = 1;
     config.gnss_recovery_course_hold_fix_count = 1;
+    config.enable_gnss_recovery_confidence_release = false;
     config.enable_gnss_reacquisition = false;
     config.enable_tilt_leveling = false;
     config.enable_static_tilt_update = false;
@@ -670,6 +671,7 @@ void TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis() {
     config.gnss_recovery_velocity_hold_fix_count = 1;
     config.gnss_recovery_course_hold_fix_count = 1;
     config.gnss_recovery_release_velocity_course_position_nis_threshold = 4.0;
+    config.enable_gnss_recovery_confidence_release = false;
     config.enable_gnss_reacquisition = false;
     config.enable_tilt_leveling = false;
     config.enable_static_tilt_update = false;
@@ -735,6 +737,7 @@ void TestGnssRecoverySoftStartDoesNotLoosenPositionGate() {
     config.gnss_recovery_min_satellites = 7;
     config.enable_gnss_recovery_soft_start = true;
     config.gnss_recovery_first_fix_position_std_scale = 3.0;
+    config.enable_gnss_recovery_confidence_release = false;
     config.enable_gnss_reacquisition = false;
     config.enable_tilt_leveling = false;
     config.enable_static_tilt_update = false;
@@ -942,6 +945,159 @@ void TestGnssPositionAlignmentAssistWithoutCourseTriggersAtLowSpeed() {
     Require(
         with_position_error_m < without_position_error_m,
         "low-speed position alignment assist should pull position closer before course becomes available"
+    );
+}
+
+void TestGnssOutageEntryYawPrelockUsesLastHealthyCourse() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_outage_entry_yaw_prelock = true;
+    config.gnss_outage_entry_yaw_prelock_min_consecutive_fixes = 1;
+    config.gnss_outage_entry_yaw_prelock_max_age_s = 2.0;
+    config.gnss_outage_entry_yaw_prelock_std_rad = 3.0 * kPi / 180.0;
+    config.max_prediction_dt_s = 1.0;
+
+    VehicleEskf3D filter{config};
+
+    LocalGnssMeasurement init_fix{};
+    init_fix.timestamp_ms = 0;
+    init_fix.useful = true;
+    init_fix.has_position = true;
+    init_fix.has_velocity = true;
+    init_fix.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    init_fix.velocity_ned_mps = Vector3{10.0, 0.0, 0.0};
+    init_fix.hdop = 1.0;
+    init_fix.satellites_used = 12;
+    filter.UpdateGnssPosition(init_fix);
+
+    LocalGnssMeasurement healthy_course_fix = init_fix;
+    healthy_course_fix.timestamp_ms = 1000;
+    healthy_course_fix.position_ned_m = Vector3{10.0, 0.0, 0.0};
+    const auto healthy_result = filter.UpdateGnssPosition(healthy_course_fix);
+    Require(
+        healthy_result.debug.gnss_course.accepted,
+        "healthy GNSS course should be accepted before outage pre-lock test"
+    );
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1500;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.3};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -config.gravity_mps2};
+    const auto predicted = filter.Predict(imu);
+    const double yaw_before_prelock = YawFromQuaternion(predicted.state.q_nb);
+
+    LocalGnssMeasurement invalid_fix{};
+    invalid_fix.timestamp_ms = 1600;
+    invalid_fix.useful = false;
+    invalid_fix.has_position = false;
+    const auto outage_result = filter.UpdateGnssPosition(invalid_fix);
+    const double yaw_after_prelock = YawFromQuaternion(outage_result.state.q_nb);
+
+    Require(
+        std::abs(yaw_before_prelock) > 0.05,
+        "gyro propagation should create a measurable yaw drift before pre-lock"
+    );
+    Require(
+        std::abs(yaw_after_prelock) < 1e-3,
+        "outage entry yaw pre-lock should pull yaw back to the last healthy GNSS course"
+    );
+    Require(
+        outage_result.note.find("outage-entry yaw pre-lock") != std::string::npos,
+        "outage entry yaw pre-lock should explain itself in the GNSS outage note"
+    );
+    Require(
+        filter.covariance()(VehicleEskf3D::kThetaZ, VehicleEskf3D::kThetaZ) <=
+            config.gnss_outage_entry_yaw_prelock_std_rad *
+                config.gnss_outage_entry_yaw_prelock_std_rad +
+                1e-9,
+        "outage entry yaw pre-lock should tighten yaw covariance"
+    );
+}
+
+void TestGnssRecoveryConfidenceReleaseCanUnlockVelocityAndCourse() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_gnss_recovery_warmup = true;
+    config.gnss_recovery_good_fix_count_threshold = 2;
+    config.gnss_recovery_max_hdop = 3.0;
+    config.gnss_recovery_min_satellites = 7;
+    config.enable_gnss_recovery_soft_start = true;
+    config.gnss_recovery_first_fix_position_std_scale = 3.0;
+    config.gnss_recovery_velocity_hold_fix_count = 1;
+    config.gnss_recovery_course_hold_fix_count = 1;
+    config.gnss_recovery_release_velocity_course_position_nis_threshold = 1.0;
+    config.enable_gnss_recovery_confidence_release = true;
+    config.gnss_recovery_confidence_position_nis_threshold = 10.0;
+    config.gnss_recovery_confidence_velocity_nis_threshold = 1.0;
+    config.gnss_recovery_confidence_course_nis_threshold = 1.0;
+    config.gnss_recovery_confidence_max_hdop = 2.0;
+    config.gnss_recovery_confidence_min_satellites = 8;
+    config.gnss_recovery_confidence_release_velocity_min_score = 3;
+    config.gnss_recovery_confidence_release_course_min_score = 4;
+    config.enable_gnss_reacquisition = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.gnss_course_update_speed_mps = 5.0;
+    config.gnss_course_max_hdop = 2.0;
+
+    VehicleEskf3D filter{config};
+
+    LocalGnssMeasurement init_fix{};
+    init_fix.timestamp_ms = 0;
+    init_fix.useful = true;
+    init_fix.has_position = true;
+    init_fix.has_velocity = true;
+    init_fix.position_ned_m = ins_fusion::core::Vector3{0.0, 0.0, 0.0};
+    init_fix.velocity_ned_mps = ins_fusion::core::Vector3{10.0, 0.0, 0.0};
+    init_fix.hdop = 1.0;
+    init_fix.satellites_used = 10;
+    filter.UpdateGnssPosition(init_fix);
+
+    LocalGnssMeasurement invalid_fix{};
+    invalid_fix.timestamp_ms = 1000;
+    invalid_fix.useful = false;
+    invalid_fix.has_position = false;
+    filter.UpdateGnssPosition(invalid_fix);
+
+    LocalGnssMeasurement warmup_fix = init_fix;
+    warmup_fix.timestamp_ms = 2000;
+    warmup_fix.position_ned_m = ins_fusion::core::Vector3{2.0, 0.0, 0.0};
+    filter.UpdateGnssPosition(warmup_fix);
+
+    LocalGnssMeasurement confidence_fix = init_fix;
+    confidence_fix.timestamp_ms = 3000;
+    confidence_fix.position_ned_m = ins_fusion::core::Vector3{30.0, 0.0, 0.0};
+
+    const auto confidence_result = filter.UpdateGnssPosition(confidence_fix);
+    Require(
+        confidence_result.debug.gnss_position.accepted,
+        "recovery confidence release test should accept gnss position update"
+    );
+    Require(
+        confidence_result.debug.gnss_velocity.attempted,
+        "recovery confidence release should unlock gnss velocity even when low-position-NIS release does not"
+    );
+    Require(
+        confidence_result.debug.gnss_course.attempted,
+        "recovery confidence release should unlock gnss course when score is high enough"
+    );
+    Require(
+        confidence_result.note.find("recovery confidence release") != std::string::npos,
+        "recovery confidence release should explain why velocity/course were released"
     );
 }
 
@@ -1595,6 +1751,8 @@ int main() {
         TestGnssRecoverySoftStartDoesNotLoosenPositionGate();
         TestGnssPositionAlignmentAssistStrengthensLargeConsistentOffsetCorrection();
         TestGnssPositionAlignmentAssistWithoutCourseTriggersAtLowSpeed();
+        TestGnssOutageEntryYawPrelockUsesLastHealthyCourse();
+        TestGnssRecoveryConfidenceReleaseCanUnlockVelocityAndCourse();
         TestNhcAdaptiveNoiseRelaxesHighTurnConstraint();
         TestNhcMotionGateSkipsHighTurnConstraint();
         TestNhcOutageAwareInitialHoldSkipsEarlyOutage();

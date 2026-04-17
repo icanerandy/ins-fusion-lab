@@ -450,6 +450,22 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("gnss_course_update_speed_mps", &VehicleEskf3DConfig::gnss_course_update_speed_mps)
         .def_readwrite("gnss_course_max_hdop", &VehicleEskf3DConfig::gnss_course_max_hdop)
         .def_readwrite(
+            "enable_gnss_outage_entry_yaw_prelock",
+            &VehicleEskf3DConfig::enable_gnss_outage_entry_yaw_prelock
+        )
+        .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_min_consecutive_fixes",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_min_consecutive_fixes
+        )
+        .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_max_age_s",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_max_age_s
+        )
+        .def_readwrite(
+            "gnss_outage_entry_yaw_prelock_std_rad",
+            &VehicleEskf3DConfig::gnss_outage_entry_yaw_prelock_std_rad
+        )
+        .def_readwrite(
             "enable_gnss_recovery_warmup",
             &VehicleEskf3DConfig::enable_gnss_recovery_warmup
         )
@@ -484,6 +500,38 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite(
             "gnss_recovery_release_velocity_course_position_nis_threshold",
             &VehicleEskf3DConfig::gnss_recovery_release_velocity_course_position_nis_threshold
+        )
+        .def_readwrite(
+            "enable_gnss_recovery_confidence_release",
+            &VehicleEskf3DConfig::enable_gnss_recovery_confidence_release
+        )
+        .def_readwrite(
+            "gnss_recovery_confidence_position_nis_threshold",
+            &VehicleEskf3DConfig::gnss_recovery_confidence_position_nis_threshold
+        )
+        .def_readwrite(
+            "gnss_recovery_confidence_velocity_nis_threshold",
+            &VehicleEskf3DConfig::gnss_recovery_confidence_velocity_nis_threshold
+        )
+        .def_readwrite(
+            "gnss_recovery_confidence_course_nis_threshold",
+            &VehicleEskf3DConfig::gnss_recovery_confidence_course_nis_threshold
+        )
+        .def_readwrite(
+            "gnss_recovery_confidence_max_hdop",
+            &VehicleEskf3DConfig::gnss_recovery_confidence_max_hdop
+        )
+        .def_readwrite(
+            "gnss_recovery_confidence_min_satellites",
+            &VehicleEskf3DConfig::gnss_recovery_confidence_min_satellites
+        )
+        .def_readwrite(
+            "gnss_recovery_confidence_release_velocity_min_score",
+            &VehicleEskf3DConfig::gnss_recovery_confidence_release_velocity_min_score
+        )
+        .def_readwrite(
+            "gnss_recovery_confidence_release_course_min_score",
+            &VehicleEskf3DConfig::gnss_recovery_confidence_release_course_min_score
         )
         .def_readwrite("nhc_min_speed_mps", &VehicleEskf3DConfig::nhc_min_speed_mps)
         .def_readwrite("nhc_min_update_interval_s", &VehicleEskf3DConfig::nhc_min_update_interval_s)
