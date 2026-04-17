@@ -134,6 +134,24 @@ def build_stable_replay_config(
         "INS_FUSION_GNSS_POSITION_ALIGNMENT_WITHOUT_COURSE_POSITION_STD_SCALE",
         filter_config.gnss_position_alignment_without_course_position_std_scale,
     )
+    filter_config.enable_gnss_position_alignment_assist_near_static = env_flag(
+        "INS_FUSION_ENABLE_GNSS_POSITION_ALIGNMENT_ASSIST_NEAR_STATIC",
+        filter_config.enable_gnss_position_alignment_assist_near_static,
+    )
+    filter_config.gnss_position_alignment_near_static_max_speed_mps = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_NEAR_STATIC_MAX_SPEED_MPS",
+        filter_config.gnss_position_alignment_near_static_max_speed_mps,
+    )
+    filter_config.gnss_position_alignment_near_static_min_consecutive_fixes = int(
+        env_float(
+            "INS_FUSION_GNSS_POSITION_ALIGNMENT_NEAR_STATIC_MIN_CONSECUTIVE_FIXES",
+            float(filter_config.gnss_position_alignment_near_static_min_consecutive_fixes),
+        )
+    )
+    filter_config.gnss_position_alignment_near_static_position_std_scale = env_float(
+        "INS_FUSION_GNSS_POSITION_ALIGNMENT_NEAR_STATIC_POSITION_STD_SCALE",
+        filter_config.gnss_position_alignment_near_static_position_std_scale,
+    )
     filter_config.enable_gnss_outage_entry_yaw_prelock = env_flag(
         "INS_FUSION_ENABLE_GNSS_OUTAGE_ENTRY_YAW_PRELOCK",
         filter_config.enable_gnss_outage_entry_yaw_prelock,

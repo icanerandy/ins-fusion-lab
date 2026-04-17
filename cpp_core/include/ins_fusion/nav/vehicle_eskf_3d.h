@@ -392,6 +392,28 @@ struct VehicleEskf3DConfig {
     // 比正常位置对齐增强（0.35）更保守，避免低速阶段过猛硬拉。
     double gnss_position_alignment_without_course_position_std_scale{0.55};
 
+    // 是否启用“近静止位置对齐增强”，默认 true。
+    //
+    // 这一步专门针对另一类窗口：
+    // - 车辆速度已经很低，甚至接近静止
+    // - 此时 course 不可靠，velocity 也几乎没有方向信息
+    // - 但 GNSS 位置创新仍然长期保持在几十米
+    //
+    // 大白话：
+    // - 既然车几乎不动了，就别再等方向信息
+    // - 直接更积极地把绝对位置往 GNSS 拉回去
+    bool enable_gnss_position_alignment_assist_near_static{true};
+
+    // 近静止位置对齐增强要求的最大速度，默认 1.0 m/s。
+    double gnss_position_alignment_near_static_max_speed_mps{1.0};
+
+    // 近静止位置对齐增强要求的最少连续 fix 数，默认 2。
+    int gnss_position_alignment_near_static_min_consecutive_fixes{2};
+
+    // 近静止位置对齐增强的标准差缩放倍数，默认 0.30。
+    // 比低速无 course 版本更积极，因为此时方向信息本来也没意义，绝对位置优先。
+    double gnss_position_alignment_near_static_position_std_scale{0.30};
+
     // 是否在 GNSS 位置 / 速度更新时，保护 odo_scale 不被“协方差侧门”直接改写，默认 true。
     //
     // 这项保护是针对当前真实日志里一个非常具体的问题加的：

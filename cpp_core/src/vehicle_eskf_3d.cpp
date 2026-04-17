@@ -1639,6 +1639,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
 
     bool position_alignment_assist_active = false;
     bool position_alignment_assist_without_course_active = false;
+    bool position_alignment_assist_near_static_active = false;
     if (config_.enable_gnss_position_alignment_assist &&
         !recovery_soft_start_position_active &&
         gnss.has_velocity &&
@@ -1702,7 +1703,14 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             gnss_speed_mps >= config_.gnss_position_alignment_without_course_min_speed_mps &&
             gnss_speed_mps <= config_.gnss_position_alignment_without_course_max_speed_mps;
 
-        if (nominal_alignment_candidate || low_speed_alignment_candidate) {
+        const bool near_static_alignment_candidate =
+            config_.enable_gnss_position_alignment_assist_near_static &&
+            position_innovation_norm_m >= config_.gnss_position_alignment_innovation_threshold_m &&
+            gnss_speed_mps <= config_.gnss_position_alignment_near_static_max_speed_mps;
+
+        if (nominal_alignment_candidate ||
+            low_speed_alignment_candidate ||
+            near_static_alignment_candidate) {
             ++consecutive_gnss_position_alignment_candidates_;
         } else {
             ResetGnssPositionAlignmentAssistState();
@@ -1724,6 +1732,16 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             position_alignment_assist_without_course_active = true;
             position_std_m *= std::clamp(
                 config_.gnss_position_alignment_without_course_position_std_scale,
+                1e-3,
+                1.0
+            );
+        } else if (near_static_alignment_candidate &&
+                   consecutive_gnss_position_alignment_candidates_ >=
+                       config_.gnss_position_alignment_near_static_min_consecutive_fixes) {
+            position_alignment_assist_active = true;
+            position_alignment_assist_near_static_active = true;
+            position_std_m *= std::clamp(
+                config_.gnss_position_alignment_near_static_position_std_scale,
                 1e-3,
                 1.0
             );
@@ -1838,14 +1856,18 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
     }
     if (position_alignment_assist_active) {
         append_note(
-            std::string(position_alignment_assist_without_course_active
-                ? "position alignment assist (without course): shrink gnss position std x"
-                : "position alignment assist: shrink gnss position std x") +
+            std::string(position_alignment_assist_near_static_active
+                ? "position alignment assist (near-static): shrink gnss position std x"
+                : (position_alignment_assist_without_course_active
+                    ? "position alignment assist (without course): shrink gnss position std x"
+                    : "position alignment assist: shrink gnss position std x")) +
             FormatFixed(
                 std::clamp(
-                    position_alignment_assist_without_course_active
-                        ? config_.gnss_position_alignment_without_course_position_std_scale
-                        : config_.gnss_position_alignment_position_std_scale,
+                    position_alignment_assist_near_static_active
+                        ? config_.gnss_position_alignment_near_static_position_std_scale
+                        : (position_alignment_assist_without_course_active
+                            ? config_.gnss_position_alignment_without_course_position_std_scale
+                            : config_.gnss_position_alignment_position_std_scale),
                     1e-3,
                     1.0
                 ),
