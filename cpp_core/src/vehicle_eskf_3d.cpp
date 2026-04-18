@@ -1,4 +1,5 @@
 #include "ins_fusion/nav/vehicle_eskf_3d.h"
+#include "ins_fusion/nav/gnss_recovery_policy.h"
 
 #include <algorithm>
 #include <Eigen/Cholesky>
@@ -380,17 +381,6 @@ std::string FormatFixed(double value, int precision) {
     return stream.str();
 }
 
-int RecoveryAcceptedFixIndexAfterWarmup(
-    int consecutive_stable_fix_count,
-    int warmup_fix_threshold
-) {
-    if (consecutive_stable_fix_count < warmup_fix_threshold) {
-        return 0;
-    }
-
-    return consecutive_stable_fix_count - warmup_fix_threshold + 1;
-}
-
 template <int MeasurementDim>
 bool RunKalmanUpdate(
     const Eigen::Matrix<double, MeasurementDim, 1>& innovation,
@@ -501,6 +491,102 @@ VehicleEskf3D::ErrorMatrix CovarianceWithProtectedOdoScaleForCurrentUpdate(
     return protected_covariance;
 }
 
+bool RunRestrictedCourseYawMountUpdate(
+    double innovation_rad,
+    double measurement_variance_rad2,
+    double nis_gate,
+    VehicleEskf3D::ErrorMatrix* covariance,
+    Eigen::Vector2d* correction_out,
+    double* nis_out
+) {
+    using PairMatrix = Eigen::Matrix2d;
+    using PairVector = Eigen::Vector2d;
+    using PairRowVector = Eigen::RowVector2d;
+
+    const auto& P = *covariance;
+    const int first_index = VehicleEskf3D::kThetaZ;
+    const int second_index = VehicleEskf3D::kYawMountResidual;
+
+    PairMatrix P_pair = PairMatrix::Zero();
+    P_pair(0, 0) = P(first_index, first_index);
+    P_pair(0, 1) = P(first_index, second_index);
+    P_pair(1, 0) = P(second_index, first_index);
+    P_pair(1, 1) = P(second_index, second_index);
+
+    // 这一版的 GNSS course 量测模型被故意限制在 2 个状态里：
+    //   z = yaw + yaw_mount_residual + noise
+    //
+    // 所以子空间 Jacobian 只有：
+    //   H_pair = [1, 1]
+    //
+    // 大白话：
+    // - 这条量测只负责说“当前方向参考整体偏了多少”
+    // - 但不让它顺着交叉协方差去直接拽位置、速度、bias
+    const PairRowVector H_pair = (PairRowVector() << 1.0, 1.0).finished();
+    const double innovation_variance =
+        std::max((H_pair * P_pair * H_pair.transpose())(0, 0) + measurement_variance_rad2, 1e-9);
+    const double nis = innovation_rad * innovation_rad / innovation_variance;
+    if (nis_out != nullptr) {
+        *nis_out = nis;
+    }
+    if (nis > nis_gate) {
+        return false;
+    }
+
+    // 标量量测对应的 2x1 Kalman 增益：
+    //   K = P_pair * H' / S
+    //
+    // 它表达的是：
+    // - 当前更不确定的是 yaw，就多修 yaw
+    // - 当前更不确定的是 yaw_mount_state，就多修 yaw_mount_state
+    const PairVector kalman_gain =
+        P_pair * H_pair.transpose() / innovation_variance;
+    *correction_out = kalman_gain * innovation_rad;
+
+    // 子空间 Joseph 更新：
+    //   P_aa' = (I - K H) P_aa (I - K H)' + K R K'
+    //
+    // 这里只更新 a = [yaw, yaw_mount] 这个 2 维子空间，
+    // 其它状态自己的方差块 P_bb 保持不变。
+    const PairMatrix identity = PairMatrix::Identity();
+    const PairMatrix correction = identity - kalman_gain * H_pair;
+    const PairMatrix P_pair_new =
+        correction * P_pair * correction.transpose() +
+        kalman_gain * measurement_variance_rad2 * kalman_gain.transpose();
+
+    // 交叉协方差也只更新和这 2 个状态有关的列/行：
+    //   P_ba' = P_ba (I - K H)'
+    //
+    // 这一步的意义是：
+    // - 承认“course 让 yaw / yaw_mount 更确定了”
+    // - 但不让这条单维方向量测直接重写其它状态的均值和方差
+    const VehicleEskf3D::ErrorMatrix P_old = *covariance;
+    (*covariance)(first_index, first_index) = P_pair_new(0, 0);
+    (*covariance)(first_index, second_index) = P_pair_new(0, 1);
+    (*covariance)(second_index, first_index) = P_pair_new(1, 0);
+    (*covariance)(second_index, second_index) = P_pair_new(1, 1);
+
+    for (int state_index = 0; state_index < VehicleEskf3D::kErrorStateDim; ++state_index) {
+        if (state_index == first_index || state_index == second_index) {
+            continue;
+        }
+
+        const Eigen::RowVector2d cross_covariance =
+            (Eigen::RowVector2d()
+                << P_old(state_index, first_index), P_old(state_index, second_index))
+                   .finished();
+        const Eigen::RowVector2d cross_covariance_new =
+            cross_covariance * correction.transpose();
+
+        (*covariance)(state_index, first_index) = cross_covariance_new(0);
+        (*covariance)(first_index, state_index) = cross_covariance_new(0);
+        (*covariance)(state_index, second_index) = cross_covariance_new(1);
+        (*covariance)(second_index, state_index) = cross_covariance_new(1);
+    }
+
+    return true;
+}
+
 template <int MeasurementDim>
 bool RunKalmanUpdateWithSeparateGateNoise(
     const Eigen::Matrix<double, MeasurementDim, 1>& innovation,
@@ -592,6 +678,7 @@ void VehicleEskf3D::Reset() {
     state_ = {};
     state_.odo_scale = config_.initial_odo_scale;
     state_.gyro_bias_radps.z = config_.initial_gyro_bias_z_radps;
+    state_.yaw_mount_residual_rad = 0.0;
     body_forward_speed_mps_ = 0.0;
     body_lateral_speed_mps_ = 0.0;
     body_vertical_speed_mps_ = 0.0;
@@ -603,6 +690,8 @@ void VehicleEskf3D::Reset() {
     last_effective_gnss_timestamp_ms_ = 0;
     last_wheel_update_timestamp_ms_ = 0;
     last_nhc_attempt_timestamp_ms_ = 0;
+    gnss_course_yaw_reference_feedback_active_ = false;
+    gnss_course_yaw_reference_feedback_rad_ = 0.0;
     ResetGnssHealthyCourseReferenceState();
     ResetGnssReacquisitionCounters();
     ResetGnssPositionAlignmentAssistState();
@@ -617,6 +706,15 @@ void VehicleEskf3D::Initialize(const core::NominalState3D& initial_state) {
     if (state_.odo_scale == 0.0) {
         state_.odo_scale = config_.initial_odo_scale;
     }
+    if (!config_.enable_yaw_mount_residual_state) {
+        state_.yaw_mount_residual_rad = 0.0;
+    } else {
+        state_.yaw_mount_residual_rad = std::clamp(
+            state_.yaw_mount_residual_rad,
+            -config_.max_abs_yaw_mount_residual_rad,
+            config_.max_abs_yaw_mount_residual_rad
+        );
+    }
     SyncBodyVelocityFromNominal();
     last_body_angular_rate_radps_.setZero();
     last_body_motion_timestamp_ms_ = state_.timestamp_ms;
@@ -626,6 +724,8 @@ void VehicleEskf3D::Initialize(const core::NominalState3D& initial_state) {
     last_effective_gnss_timestamp_ms_ = state_.timestamp_ms;
     last_wheel_update_timestamp_ms_ = 0;
     last_nhc_attempt_timestamp_ms_ = 0;
+    gnss_course_yaw_reference_feedback_active_ = false;
+    gnss_course_yaw_reference_feedback_rad_ = 0.0;
     ResetGnssHealthyCourseReferenceState();
     ResetGnssReacquisitionCounters();
     ResetGnssPositionAlignmentAssistState();
@@ -647,6 +747,20 @@ void VehicleEskf3D::SetGnssAvailability(bool available, std::int64_t timestamp_m
         gnss_outage_active_ = true;
         gnss_outage_start_timestamp_ms_ = timestamp_ms;
     }
+}
+
+void VehicleEskf3D::SetGnssCourseYawReferenceFeedback(double feedback_rad, bool active) {
+    // 约定：
+    // 1. feedback 的符号与 course 创新同向
+    //    feedback > 0 表示 raw course 相对当前 yaw 偏大
+    // 2. 真正把 raw course 当参考值时，再做：
+    //      course_ref = raw_course - feedback
+    //
+    // 大白话：
+    // - 先把“长期稳定的小偏差”记下来
+    // - 以后要拿 course 当参考时，先把这点偏差扣掉
+    gnss_course_yaw_reference_feedback_active_ = active;
+    gnss_course_yaw_reference_feedback_rad_ = active ? feedback_rad : 0.0;
 }
 
 core::ReplayStepResult VehicleEskf3D::Predict(const core::ImuSample& imu_sample) {
@@ -1342,21 +1456,26 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
         );
         const double predicted_yaw_rad = YawFromQuaternion(state_.q_nb);
-        const double innovation = NormalizeAngle(measured_course_rad - predicted_yaw_rad);
+        const double predicted_course_rad = PredictedGnssCourseMeasurementRad();
+        const double innovation = NormalizeAngle(measured_course_rad - predicted_course_rad);
 
         result.debug.gnss_course.attempted = true;
         result.debug.gnss_course.measured = measured_course_rad;
-        result.debug.gnss_course.predicted = predicted_yaw_rad;
+        result.debug.gnss_course.predicted = predicted_course_rad;
         result.debug.gnss_course.innovation = innovation;
         result.debug.gnss_course.gate = config_.gnss_course_nis_gate;
 
         RowVectorState H_course = RowVectorState::Zero();
         H_course(0, kThetaZ) = 1.0;
+        if (config_.enable_yaw_mount_residual_state) {
+            H_course(0, kYawMountResidual) = 1.0;
+        }
 
         Eigen::Matrix<double, 1, 1> R_course;
         R_course(0, 0) = config_.gnss_course_std_rad * config_.gnss_course_std_rad;
 
-        if (config_.enable_gnss_course_yaw_only_update) {
+        if (config_.enable_gnss_course_yaw_only_update ||
+            config_.enable_yaw_mount_residual_state) {
             // 这条分支是当前主推荐实现：
             // “GNSS course 只修 yaw，不直接去拉速度/位置/bias”。
             //
@@ -1367,17 +1486,74 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             // 3. 对车载短时隧道预测来说，我们更想要“稳稳地纠 yaw”，
             //    而不是让一条方向量测去大幅改速度
             //
-            // 因此这里采用一个更直观的 1 维 yaw-only 更新：
-            //   观测量: course
-            //   被修状态: dtheta_z / yaw
-            //   其它状态: 不直接改
+            // 因此这里采用一个更直观的受限子空间更新：
+            // 1. 没开 yaw_mount_state 时：
+            //      只修 dtheta_z / yaw
+            // 2. 开了 yaw_mount_state 时：
+            //      只修 [dtheta_z, d_yaw_mount]
+            //      其它状态仍然不直接改
             //
             // 这样虽然比“完整误差态联合回灌”更保守，
             // 但语义更匹配这条量测，也更符合当前低成本车载工程目标。
 
+            const double measurement_variance = R_course(0, 0);
+            if (config_.enable_yaw_mount_residual_state) {
+                Eigen::Vector2d correction = Eigen::Vector2d::Zero();
+                double nis_course = 0.0;
+                const bool accepted = RunRestrictedCourseYawMountUpdate(
+                    innovation,
+                    measurement_variance,
+                    config_.gnss_course_nis_gate,
+                    &covariance_,
+                    &correction,
+                    &nis_course
+                );
+
+                result.debug.gnss_course.nis = nis_course;
+                if (!accepted) {
+                    ResetGnssHealthyCourseReferenceState();
+                    if (config_.enable_gnss_course_reject_yaw_inflation) {
+                        const double min_yaw_variance =
+                            config_.gnss_course_reject_inflate_min_yaw_std_rad *
+                            config_.gnss_course_reject_inflate_min_yaw_std_rad;
+                        covariance_(kThetaZ, kThetaZ) =
+                            std::max(covariance_(kThetaZ, kThetaZ), min_yaw_variance);
+                    }
+                    append_note(
+                        "reject gnss course pseudo-heading update by NIS (" +
+                        FormatNis(nis_course) + ")"
+                    );
+                    return;
+                }
+
+                // 这里仍然坚持“course 只改方向相关状态”的工程原则：
+                // - correction(0) 修 yaw
+                // - correction(1) 修 yaw_mount_state
+                // - 位置/速度/bias 均值完全不动
+                state_.q_nb = ReplaceYawPreserveTilt(
+                    state_.q_nb,
+                    NormalizeAngle(predicted_yaw_rad + correction(0))
+                );
+                state_.yaw_mount_residual_rad = std::clamp(
+                    state_.yaw_mount_residual_rad + correction(1),
+                    -config_.max_abs_yaw_mount_residual_rad,
+                    config_.max_abs_yaw_mount_residual_rad
+                );
+                SyncBodyVelocityFromNominal();
+
+                result.flags.gnss_course_applied = true;
+                result.debug.gnss_course.accepted = true;
+                UpdateGnssHealthyCourseReference(
+                    gnss.timestamp_ms,
+                    measured_course_rad,
+                    innovation
+                );
+                append_note("apply gnss course pseudo-heading update (yaw + yaw-mount-state)");
+                return;
+            }
+
             const double prior_yaw_variance =
                 std::max(covariance_(kThetaZ, kThetaZ), 1e-9);
-            const double measurement_variance = R_course(0, 0);
             const double innovation_variance =
                 std::max(prior_yaw_variance + measurement_variance, 1e-9);
             const double nis_course = innovation * innovation / innovation_variance;
@@ -1399,34 +1575,12 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
                 return;
             }
 
-            // 标量 Kalman 增益：
-            //   K = P_yyaw / (P_yyaw + R)
-            //
-            // 它表达的是：
-            // - 如果当前 yaw 自己很不确定，就多信一点 course
-            // - 如果当前 yaw 已经比较自信，就少信一点 course
             const double yaw_gain = prior_yaw_variance / innovation_variance;
             const double yaw_correction = yaw_gain * innovation;
-
-            // 这里只改 yaw，保持 roll/pitch 不动。
             const double corrected_yaw_rad =
                 NormalizeAngle(predicted_yaw_rad + yaw_correction);
             state_.q_nb = ReplaceYawPreserveTilt(state_.q_nb, corrected_yaw_rad);
 
-            // yaw-only 协方差更新：
-            //
-            // 我们显式使用下面这个“只测到 yaw、只修 yaw”的误差传播关系：
-            //   e_theta_new = (1 - K) * e_theta - K * n
-            //   e_other_new = e_other
-            //
-            // 因此：
-            // 1. yaw 方差会下降
-            // 2. 其它状态方差保持不变
-            // 3. 其它状态和 yaw 的互协方差按 (1-K) 缩小
-            //
-            // 这样做的意义是：
-            // - 保留“这条量测让 yaw 更确定了”这个统计效果
-            // - 但又不让这条量测直接去改速度/位置
             const double cross_scale = 1.0 - yaw_gain;
             for (int state_index = 0; state_index < kErrorStateDim; ++state_index) {
                 if (state_index == kThetaZ) {
@@ -1439,8 +1593,6 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
                 cross_scale * cross_scale * prior_yaw_variance +
                 yaw_gain * yaw_gain * measurement_variance;
 
-            // 由于姿态改了，同一份 nominal velocity 对应的 body frame 分解也会变化。
-            // 因此要立刻把内部缓存的 body forward/lateral/vertical 速度重新同步一次。
             SyncBodyVelocityFromNominal();
 
             result.flags.gnss_course_applied = true;
@@ -1514,6 +1666,22 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         } else if (prelock_mode == GnssOutageYawPrelockMode::kBlend) {
             append_note("apply gnss outage-entry yaw pre-lock (blend)");
         }
+        if (prelock_mode != GnssOutageYawPrelockMode::kNone) {
+            if (config_.enable_yaw_mount_residual_state &&
+                std::abs(state_.yaw_mount_residual_rad) > 1e-9) {
+                append_note(
+                    "use yaw mount state " +
+                    FormatFixed(state_.yaw_mount_residual_rad * 180.0 / kPi, 2) +
+                    " deg"
+                );
+            } else if (gnss_course_yaw_reference_feedback_active_) {
+                append_note(
+                    "use yaw reference feedback " +
+                    FormatFixed(gnss_course_yaw_reference_feedback_rad_ * 180.0 / kPi, 2) +
+                    " deg"
+                );
+            }
+        }
         FinalizeDebugRecord(&result, gnss.timestamp_ms, core::ReplayEventKind::kGnssPosition);
         return result;
     }
@@ -1525,7 +1693,9 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             if (Norm(gnss.velocity_ned_mps) >= config_.gnss_course_init_speed_mps) {
                 state_.q_nb = ReplaceYawPreserveTilt(
                     state_.q_nb,
-                    std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
+                    AdjustedGnssCourseReference(
+                        std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
+                    )
                 );
             }
         }
@@ -1537,7 +1707,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         ResetGnssPositionAlignmentAssistState();
         last_gnss_fix_useful_ = true;
         consecutive_gnss_recovery_stable_fixes_ =
-            IsGnssRecoveryStableFix(gnss) ? 1 : 0;
+            IsGnssRecoveryStableFixMeasurement(config_, gnss) ? 1 : 0;
         ClearGnssOutage(gnss.timestamp_ms);
         ResetCovariance();
         result.state = state_;
@@ -1556,28 +1726,34 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
     // 大白话：
     // - 隧道口第一帧 useful=true 不代表真的恢复稳了
     // - 先让它连续过几次体检，再交给 KF
-    const bool recovered_from_unusable = !last_gnss_fix_useful_;
-    if (recovered_from_unusable) {
-        consecutive_gnss_recovery_stable_fixes_ = 0;
-    }
+    const GnssRecoveryTrackingDecision recovery_tracking =
+        AdvanceGnssRecoveryTrackingDecision(
+            config_,
+            GnssRecoveryTrackingInputs{
+                last_gnss_fix_useful_,
+                consecutive_gnss_recovery_stable_fixes_,
+                IsGnssRecoveryStableFixMeasurement(config_, gnss),
+            }
+        );
     last_gnss_fix_useful_ = true;
+    consecutive_gnss_recovery_stable_fixes_ =
+        recovery_tracking.next_consecutive_stable_fix_count;
 
-    if (IsGnssRecoveryStableFix(gnss)) {
-        ++consecutive_gnss_recovery_stable_fixes_;
-    } else {
-        consecutive_gnss_recovery_stable_fixes_ = 0;
-    }
-
-    const bool recovery_warmup_active =
-        config_.enable_gnss_recovery_warmup &&
-        consecutive_gnss_recovery_stable_fixes_ < config_.gnss_recovery_good_fix_count_threshold;
+    const GnssRecoveryStageDecision recovery_stage = recovery_tracking.stage;
+    const bool recovery_warmup_active = recovery_stage.recovery_warmup_active;
 
     if (recovery_warmup_active) {
-        if (config_.enable_gnss_reacquisition && IsGnssReacquisitionCandidate(gnss)) {
-            ++consecutive_gnss_reacquire_candidates_;
-        } else {
-            consecutive_gnss_reacquire_candidates_ = 0;
-        }
+        const GnssReacquisitionDecision warmup_reacquisition =
+            EvaluateGnssReacquisitionDecision(
+                config_,
+                GnssReacquisitionDecisionInputs{
+                    consecutive_gnss_position_rejects_,
+                    consecutive_gnss_reacquire_candidates_,
+                    IsGnssReacquisitionCandidateMeasurement(config_, gnss),
+                }
+            );
+        consecutive_gnss_reacquire_candidates_ =
+            warmup_reacquisition.next_consecutive_candidate_count;
         ResetGnssPositionAlignmentAssistState();
         const GnssOutageYawPrelockMode prelock_mode = MarkGnssOutageStart(gnss.timestamp_ms);
 
@@ -1608,6 +1784,22 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         } else if (prelock_mode == GnssOutageYawPrelockMode::kBlend) {
             append_note("apply gnss outage-entry yaw pre-lock (blend)");
         }
+        if (prelock_mode != GnssOutageYawPrelockMode::kNone) {
+            if (config_.enable_yaw_mount_residual_state &&
+                std::abs(state_.yaw_mount_residual_rad) > 1e-9) {
+                append_note(
+                    "use yaw mount state " +
+                    FormatFixed(state_.yaw_mount_residual_rad * 180.0 / kPi, 2) +
+                    " deg"
+                );
+            } else if (gnss_course_yaw_reference_feedback_active_) {
+                append_note(
+                    "use yaw reference feedback " +
+                    FormatFixed(gnss_course_yaw_reference_feedback_rad_ * 180.0 / kPi, 2) +
+                    " deg"
+                );
+            }
+        }
 
         if (state_.timestamp_ms < gnss.timestamp_ms) {
             state_.timestamp_ms = gnss.timestamp_ms;
@@ -1624,22 +1816,14 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
     // 大白话：
     // - 预热负责“先别进”
     // - 软启动负责“开始进了，但先轻一点”
-    const int recovery_fix_index_after_warmup = RecoveryAcceptedFixIndexAfterWarmup(
-        consecutive_gnss_recovery_stable_fixes_,
-        config_.gnss_recovery_good_fix_count_threshold
-    );
-
+    const int recovery_fix_index_after_warmup =
+        recovery_stage.recovery_fix_index_after_warmup;
     const bool recovery_soft_start_position_active =
-        config_.enable_gnss_recovery_soft_start &&
-        recovery_fix_index_after_warmup == 1;
+        recovery_stage.recovery_soft_start_position_active;
     const bool hold_velocity_for_recovery_soft_start =
-        config_.enable_gnss_recovery_soft_start &&
-        recovery_fix_index_after_warmup > 0 &&
-        recovery_fix_index_after_warmup <= config_.gnss_recovery_velocity_hold_fix_count;
+        recovery_stage.hold_velocity_for_soft_start;
     const bool hold_course_for_recovery_soft_start =
-        config_.enable_gnss_recovery_soft_start &&
-        recovery_fix_index_after_warmup > 0 &&
-        recovery_fix_index_after_warmup <= config_.gnss_recovery_course_hold_fix_count;
+        recovery_stage.hold_course_for_soft_start;
 
     // 位置量测模型：
     //   z_pos = p_ned
@@ -1710,73 +1894,60 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             const double measured_course_rad = NormalizeAngle(
                 std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
             );
-            const double predicted_yaw_rad = YawFromQuaternion(state_.q_nb);
+            const double predicted_course_rad = PredictedGnssCourseMeasurementRad();
             const double course_innovation =
-                NormalizeAngle(measured_course_rad - predicted_yaw_rad);
+                NormalizeAngle(measured_course_rad - predicted_course_rad);
             const double course_measurement_variance =
                 config_.gnss_course_std_rad * config_.gnss_course_std_rad;
-            const double course_innovation_variance =
-                std::max(covariance_(kThetaZ, kThetaZ) + course_measurement_variance, 1e-9);
+            double course_innovation_variance = std::max(
+                covariance_(kThetaZ, kThetaZ) + course_measurement_variance,
+                1e-9
+            );
+            if (config_.enable_yaw_mount_residual_state) {
+                course_innovation_variance = std::max(
+                    covariance_(kThetaZ, kThetaZ) +
+                        covariance_(kYawMountResidual, kYawMountResidual) +
+                        2.0 * covariance_(kThetaZ, kYawMountResidual) +
+                        course_measurement_variance,
+                    1e-9
+                );
+            }
             course_nis_preview =
                 course_innovation * course_innovation / course_innovation_variance;
         }
 
-        const bool nominal_alignment_candidate =
-            position_innovation_norm_m >= config_.gnss_position_alignment_innovation_threshold_m &&
-            velocity_nis_preview <= config_.gnss_position_alignment_velocity_nis_threshold &&
-            course_preview_available &&
-            course_nis_preview <= config_.gnss_position_alignment_course_nis_threshold;
-
-        const bool low_speed_alignment_candidate =
-            config_.enable_gnss_position_alignment_assist_without_course &&
-            position_innovation_norm_m >= config_.gnss_position_alignment_innovation_threshold_m &&
-            velocity_nis_preview <= config_.gnss_position_alignment_velocity_nis_threshold &&
-            !course_preview_available &&
-            gnss_speed_mps >= config_.gnss_position_alignment_without_course_min_speed_mps &&
-            gnss_speed_mps <= config_.gnss_position_alignment_without_course_max_speed_mps;
-
-        const bool near_static_alignment_candidate =
-            config_.enable_gnss_position_alignment_assist_near_static &&
-            position_innovation_norm_m >= config_.gnss_position_alignment_innovation_threshold_m &&
-            gnss_speed_mps <= config_.gnss_position_alignment_near_static_max_speed_mps;
-
-        if (nominal_alignment_candidate ||
-            low_speed_alignment_candidate ||
-            near_static_alignment_candidate) {
-            ++consecutive_gnss_position_alignment_candidates_;
-        } else {
-            ResetGnssPositionAlignmentAssistState();
-        }
-
-        if (nominal_alignment_candidate &&
-            consecutive_gnss_position_alignment_candidates_ >=
-                config_.gnss_position_alignment_min_consecutive_fixes) {
-            position_alignment_assist_active = true;
-            position_std_m *= std::clamp(
-                config_.gnss_position_alignment_position_std_scale,
-                1e-3,
-                1.0
+        const bool velocity_preview_available =
+            velocity_solver.info() == Eigen::Success;
+        const GnssPositionAlignmentAssistDecision alignment_assist_decision =
+            EvaluateGnssPositionAlignmentAssistDecision(
+                config_,
+                GnssPositionAlignmentAssistInputs{
+                    recovery_soft_start_position_active,
+                    gnss.has_velocity,
+                    gnss.hdop,
+                    gnss.satellites_used,
+                    position_innovation_norm_m,
+                    velocity_preview_available,
+                    velocity_nis_preview,
+                    course_preview_available,
+                    course_nis_preview,
+                    gnss_speed_mps,
+                    consecutive_gnss_position_alignment_candidates_,
+                }
             );
-        } else if (low_speed_alignment_candidate &&
-                   consecutive_gnss_position_alignment_candidates_ >=
-                       config_.gnss_position_alignment_without_course_min_consecutive_fixes) {
+        consecutive_gnss_position_alignment_candidates_ =
+            alignment_assist_decision.next_consecutive_candidate_count;
+
+        if (alignment_assist_decision.active_mode !=
+            GnssPositionAlignmentAssistMode::kNone) {
             position_alignment_assist_active = true;
-            position_alignment_assist_without_course_active = true;
-            position_std_m *= std::clamp(
-                config_.gnss_position_alignment_without_course_position_std_scale,
-                1e-3,
-                1.0
-            );
-        } else if (near_static_alignment_candidate &&
-                   consecutive_gnss_position_alignment_candidates_ >=
-                       config_.gnss_position_alignment_near_static_min_consecutive_fixes) {
-            position_alignment_assist_active = true;
-            position_alignment_assist_near_static_active = true;
-            position_std_m *= std::clamp(
-                config_.gnss_position_alignment_near_static_position_std_scale,
-                1e-3,
-                1.0
-            );
+            position_alignment_assist_without_course_active =
+                alignment_assist_decision.active_mode ==
+                GnssPositionAlignmentAssistMode::kWithoutCourse;
+            position_alignment_assist_near_static_active =
+                alignment_assist_decision.active_mode ==
+                GnssPositionAlignmentAssistMode::kNearStatic;
+            position_std_m *= alignment_assist_decision.position_std_scale;
         }
     } else {
         ResetGnssPositionAlignmentAssistState();
@@ -1814,32 +1985,44 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         result.debug.gnss_position.nis = nis_pos;
         result.note = "reject gnss position update: NIS gate failed (" + FormatNis(nis_pos) + ")";
 
+        const GnssRejectedPositionHandlingDecision rejected_position_handling =
+            EvaluateGnssRejectedPositionHandlingDecision(
+                config_,
+                GnssRejectedPositionHandlingInputs{
+                    consecutive_gnss_position_rejects_,
+                    consecutive_gnss_reacquire_candidates_,
+                    IsGnssReacquisitionCandidateMeasurement(config_, gnss),
+                    hold_course_for_recovery_soft_start,
+                    gnss.has_velocity,
+                    Norm(gnss.velocity_ned_mps),
+                    gnss.hdop,
+                }
+            );
+        consecutive_gnss_reacquire_candidates_ =
+            rejected_position_handling.next_consecutive_reacquire_candidate_count;
+
+        const bool trigger_gnss_reacquisition_reset =
+            rejected_position_handling.trigger_reacquisition_reset;
+
         // 即使位置被拒，如果当前 GNSS 速度方向质量足够好，
         // 仍然值得尝试用 course 去约束 yaw。
         // 这能避免“位置一旦长期拒绝，yaw 也完全失去外部参考”的情况。
         //
-        // 但如果当前还处在“恢复软启动”的第一帧窗口，
-        // 那就继续保持谨慎，不让 course 提前抢跑。
-        if (hold_course_for_recovery_soft_start) {
-            const double gnss_speed_mps = Norm(gnss.velocity_ned_mps);
-            if (gnss.has_velocity &&
-                gnss_speed_mps >= config_.gnss_course_update_speed_mps &&
-                gnss.hdop <= config_.gnss_course_max_hdop) {
-                append_note("skip gnss course pseudo-heading update: recovery soft-start");
-            }
-        } else {
+        // 但这里再加一层优先级：
+        // - 如果这一帧已经满足 reacq reset 条件
+        // - 那就直接走 reset，不再让 course 先做一次小修正
+        //
+        // 大白话：
+        // - 同一帧既然都决定“整包重接”了
+        // - 就别先来一脚轻微的 course 更新，再马上硬 reset
+        if (rejected_position_handling.should_note_soft_start_skip) {
+            append_note("skip gnss course pseudo-heading update: recovery soft-start");
+        }
+        if (rejected_position_handling.allow_course_update) {
             try_gnss_course_update();
         }
 
-        if (config_.enable_gnss_reacquisition && IsGnssReacquisitionCandidate(gnss)) {
-            ++consecutive_gnss_reacquire_candidates_;
-        } else {
-            consecutive_gnss_reacquire_candidates_ = 0;
-        }
-
-        if (config_.enable_gnss_reacquisition &&
-            consecutive_gnss_position_rejects_ >= config_.gnss_reacquire_reject_count_threshold &&
-            consecutive_gnss_reacquire_candidates_ >= config_.gnss_reacquire_candidate_count_threshold) {
+        if (trigger_gnss_reacquisition_reset) {
             const bool yaw_reset_from_velocity =
                 gnss.has_velocity &&
                 Norm(gnss.velocity_ned_mps) >= config_.gnss_reacquire_min_speed_mps;
@@ -1860,6 +2043,20 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
                 std::to_string(consecutive_gnss_reacquire_candidates_) +
                 " good candidates"
             );
+            if (config_.enable_yaw_mount_residual_state &&
+                std::abs(state_.yaw_mount_residual_rad) > 1e-9) {
+                append_note(
+                    "use yaw mount state " +
+                    FormatFixed(state_.yaw_mount_residual_rad * 180.0 / kPi, 2) +
+                    " deg"
+                );
+            } else if (gnss_course_yaw_reference_feedback_active_) {
+                append_note(
+                    "use yaw reference feedback " +
+                    FormatFixed(gnss_course_yaw_reference_feedback_rad_ * 180.0 / kPi, 2) +
+                    " deg"
+                );
+            }
             ClearGnssOutage(gnss.timestamp_ms);
             ResetGnssReacquisitionCounters();
             ResetGnssPositionAlignmentAssistState();
@@ -1911,15 +2108,10 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         );
     }
 
-    const bool release_velocity_and_course_for_low_position_nis =
-        config_.enable_gnss_recovery_soft_start &&
-        recovery_fix_index_after_warmup == 1 &&
-        nis_pos <= config_.gnss_recovery_release_velocity_course_position_nis_threshold;
-    bool release_velocity_for_recovery_confidence = false;
-    bool release_course_for_recovery_confidence = false;
-    int recovery_confidence_score = 0;
     double recovery_velocity_nis_preview = std::numeric_limits<double>::infinity();
     double recovery_course_nis_preview = std::numeric_limits<double>::infinity();
+    bool recovery_velocity_preview_available = false;
+    bool recovery_course_preview_available = false;
 
     if (config_.enable_gnss_recovery_confidence_release &&
         config_.enable_gnss_recovery_soft_start &&
@@ -1927,10 +2119,6 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
         gnss.has_velocity &&
         gnss.hdop <= config_.gnss_recovery_confidence_max_hdop &&
         gnss.satellites_used >= config_.gnss_recovery_confidence_min_satellites) {
-        if (nis_pos <= config_.gnss_recovery_confidence_position_nis_threshold) {
-            ++recovery_confidence_score;
-        }
-
         const Eigen::Matrix<double, 3, 1> velocity_innovation_preview =
             ToEigen(gnss.velocity_ned_mps) - ToEigen(state_.velocity_ned_mps);
         const double velocity_std_mps_preview =
@@ -1944,13 +2132,10 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             covariance_.block<3, 3>(kVelN, kVelN) + velocity_R_preview;
         const Eigen::LDLT<Eigen::Matrix<double, 3, 3>> velocity_solver(velocity_S_preview);
         if (velocity_solver.info() == Eigen::Success) {
+            recovery_velocity_preview_available = true;
             recovery_velocity_nis_preview =
                 velocity_innovation_preview.transpose() *
                 velocity_solver.solve(velocity_innovation_preview);
-            if (recovery_velocity_nis_preview <=
-                config_.gnss_recovery_confidence_velocity_nis_threshold) {
-                ++recovery_confidence_score;
-            }
         }
 
         const double gnss_speed_mps = Norm(gnss.velocity_ned_mps);
@@ -1958,36 +2143,56 @@ core::ReplayStepResult VehicleEskf3D::UpdateGnssPosition(const core::LocalGnssMe
             gnss_speed_mps >= config_.gnss_course_update_speed_mps &&
             gnss.hdop <= config_.gnss_course_max_hdop;
         if (course_preview_available) {
+            recovery_course_preview_available = true;
             const double measured_course_rad = NormalizeAngle(
                 std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
             );
-            const double predicted_yaw_rad = YawFromQuaternion(state_.q_nb);
+            const double predicted_course_rad = PredictedGnssCourseMeasurementRad();
             const double course_innovation =
-                NormalizeAngle(measured_course_rad - predicted_yaw_rad);
+                NormalizeAngle(measured_course_rad - predicted_course_rad);
             const double course_measurement_variance =
                 config_.gnss_course_std_rad * config_.gnss_course_std_rad;
-            const double course_innovation_variance =
-                std::max(covariance_(kThetaZ, kThetaZ) + course_measurement_variance, 1e-9);
+            double course_innovation_variance = std::max(
+                covariance_(kThetaZ, kThetaZ) + course_measurement_variance,
+                1e-9
+            );
+            if (config_.enable_yaw_mount_residual_state) {
+                course_innovation_variance = std::max(
+                    covariance_(kThetaZ, kThetaZ) +
+                        covariance_(kYawMountResidual, kYawMountResidual) +
+                        2.0 * covariance_(kThetaZ, kYawMountResidual) +
+                        course_measurement_variance,
+                    1e-9
+                );
+            }
             recovery_course_nis_preview =
                 course_innovation * course_innovation / course_innovation_variance;
-            if (recovery_course_nis_preview <=
-                config_.gnss_recovery_confidence_course_nis_threshold) {
-                ++recovery_confidence_score;
-            }
         }
-
-        if (gnss.hdop <= config_.gnss_recovery_confidence_max_hdop &&
-            gnss.satellites_used >= config_.gnss_recovery_confidence_min_satellites) {
-            ++recovery_confidence_score;
-        }
-
-        release_velocity_for_recovery_confidence =
-            recovery_confidence_score >=
-            config_.gnss_recovery_confidence_release_velocity_min_score;
-        release_course_for_recovery_confidence =
-            recovery_confidence_score >=
-            config_.gnss_recovery_confidence_release_course_min_score;
     }
+
+    const GnssRecoveryConfidenceDecision recovery_confidence =
+        EvaluateGnssRecoveryConfidenceDecision(
+            config_,
+            GnssRecoveryConfidenceInputs{
+                recovery_fix_index_after_warmup,
+                nis_pos,
+                gnss.has_velocity,
+                gnss.hdop,
+                gnss.satellites_used,
+                recovery_velocity_preview_available,
+                recovery_velocity_nis_preview,
+                recovery_course_preview_available,
+                recovery_course_nis_preview,
+            }
+        );
+    const bool release_velocity_and_course_for_low_position_nis =
+        recovery_confidence.release_velocity_and_course_for_low_position_nis;
+    const bool release_velocity_for_recovery_confidence =
+        recovery_confidence.release_velocity_for_confidence;
+    const bool release_course_for_recovery_confidence =
+        recovery_confidence.release_course_for_confidence;
+    const int recovery_confidence_score =
+        recovery_confidence.recovery_confidence_score;
 
     const bool hold_velocity_after_position_check =
         hold_velocity_for_recovery_soft_start &&
@@ -2466,6 +2671,33 @@ void VehicleEskf3D::ResetCovariance() {
     covariance_(kBiasAz, kBiasAz) = covariance_(kBiasAx, kBiasAx);
     covariance_(kOdoScale, kOdoScale) =
         config_.initial_odo_scale_std * config_.initial_odo_scale_std;
+    covariance_(kYawMountResidual, kYawMountResidual) =
+        config_.enable_yaw_mount_residual_state
+            ? config_.initial_yaw_mount_residual_std_rad *
+                  config_.initial_yaw_mount_residual_std_rad
+            : 0.0;
+}
+
+void VehicleEskf3D::ResetCovariancePreserveYawMountResidual() {
+    const double preserved_state_rad = state_.yaw_mount_residual_rad;
+    const double preserved_variance_rad2 = covariance_(kYawMountResidual, kYawMountResidual);
+
+    ResetCovariance();
+
+    if (!config_.enable_yaw_mount_residual_state ||
+        !config_.preserve_yaw_mount_residual_on_gnss_reacquire_reset) {
+        state_.yaw_mount_residual_rad = 0.0;
+        covariance_(kYawMountResidual, kYawMountResidual) = 0.0;
+        return;
+    }
+
+    state_.yaw_mount_residual_rad = std::clamp(
+        preserved_state_rad,
+        -config_.max_abs_yaw_mount_residual_rad,
+        config_.max_abs_yaw_mount_residual_rad
+    );
+    covariance_(kYawMountResidual, kYawMountResidual) =
+        std::max(preserved_variance_rad2, 0.0);
 }
 
 void VehicleEskf3D::PropagateCovariance(double dt_s) {
@@ -2539,6 +2771,11 @@ void VehicleEskf3D::PropagateCovariance(double dt_s) {
     Q(kBiasAz, kBiasAz) = Q(kBiasAx, kBiasAx);
     Q(kOdoScale, kOdoScale) =
         config_.process_odo_scale_std * config_.process_odo_scale_std * dt_s;
+    Q(kYawMountResidual, kYawMountResidual) =
+        config_.enable_yaw_mount_residual_state
+            ? config_.process_yaw_mount_residual_std_rad *
+                  config_.process_yaw_mount_residual_std_rad * dt_s
+            : 0.0;
 
     covariance_ = F * covariance_ * F.transpose() + Q;
 }
@@ -2578,6 +2815,15 @@ void VehicleEskf3D::ApplyErrorCorrection(const ErrorVector& dx) {
         config_.min_odo_scale,
         config_.max_odo_scale
     );
+    if (config_.enable_yaw_mount_residual_state) {
+        state_.yaw_mount_residual_rad = std::clamp(
+            state_.yaw_mount_residual_rad + dx(kYawMountResidual),
+            -config_.max_abs_yaw_mount_residual_rad,
+            config_.max_abs_yaw_mount_residual_rad
+        );
+    } else {
+        state_.yaw_mount_residual_rad = 0.0;
+    }
 
     // 所有误差状态回灌完成后，立刻把 nominal velocity 重新拆回 body velocity。
     //
@@ -2613,54 +2859,48 @@ void VehicleEskf3D::ResetGnssRecoveryWarmupState() {
 VehicleEskf3D::GnssOutageYawPrelockMode VehicleEskf3D::ApplyGnssOutageEntryYawPrelock(
     std::int64_t timestamp_ms
 ) {
-    if (!config_.enable_gnss_outage_entry_yaw_prelock ||
-        !has_recent_gnss_healthy_course_reference_ ||
-        !state_.initialized) {
-        return GnssOutageYawPrelockMode::kNone;
-    }
-
-    if (consecutive_gnss_healthy_course_reference_fixes_ <
-        config_.gnss_outage_entry_yaw_prelock_min_consecutive_fixes) {
-        return GnssOutageYawPrelockMode::kNone;
-    }
-
     const double age_s =
-        std::max(0.0, static_cast<double>(timestamp_ms - last_gnss_healthy_course_timestamp_ms_) * 1e-3);
-    if (age_s > config_.gnss_outage_entry_yaw_prelock_max_age_s) {
-        return GnssOutageYawPrelockMode::kNone;
-    }
-
-    if (last_body_motion_timestamp_ms_ > 0) {
-        const double motion_age_s = std::max(
+        std::max(
             0.0,
-            static_cast<double>(timestamp_ms - last_body_motion_timestamp_ms_) * 1e-3
+            static_cast<double>(timestamp_ms - last_gnss_healthy_course_timestamp_ms_) * 1e-3
         );
-        if (motion_age_s <= 0.5) {
-            if (std::abs(last_body_angular_rate_radps_.z()) >
-                    config_.gnss_outage_entry_yaw_prelock_max_yaw_rate_radps ||
-                std::abs(last_body_lateral_accel_mps2_) >
-                    config_.gnss_outage_entry_yaw_prelock_max_lateral_accel_mps2) {
-                return GnssOutageYawPrelockMode::kNone;
-            }
-        }
-    }
+    const bool has_recent_body_motion_sample = last_body_motion_timestamp_ms_ > 0;
+    const double motion_age_s = has_recent_body_motion_sample
+        ? std::max(
+              0.0,
+              static_cast<double>(timestamp_ms - last_body_motion_timestamp_ms_) * 1e-3
+          )
+        : std::numeric_limits<double>::infinity();
 
-    if (last_gnss_healthy_course_delta_abs_rad_ >
-            config_.gnss_outage_entry_yaw_prelock_max_course_delta_rad ||
-        last_gnss_healthy_course_innovation_abs_rad_ >
-            config_.gnss_outage_entry_yaw_prelock_max_course_innovation_rad) {
+    if (!ShouldAttemptGnssOutageEntryYawPrelock(
+            config_,
+            GnssOutageYawPrelockGateInputs{
+                has_recent_gnss_healthy_course_reference_,
+                state_.initialized,
+                consecutive_gnss_healthy_course_reference_fixes_,
+                age_s,
+                has_recent_body_motion_sample,
+                motion_age_s,
+                std::abs(last_body_angular_rate_radps_.z()),
+                std::abs(last_body_lateral_accel_mps2_),
+                last_gnss_healthy_course_delta_abs_rad_,
+                last_gnss_healthy_course_innovation_abs_rad_,
+            }
+        )) {
         return GnssOutageYawPrelockMode::kNone;
     }
 
     const double current_yaw_rad = YawFromQuaternion(state_.q_nb);
+    const double corrected_reference_yaw_rad =
+        AdjustedGnssCourseReference(last_gnss_healthy_course_rad_);
     const double yaw_error_rad =
-        NormalizeAngle(last_gnss_healthy_course_rad_ - current_yaw_rad);
+        NormalizeAngle(corrected_reference_yaw_rad - current_yaw_rad);
     double corrected_yaw_rad = current_yaw_rad;
     GnssOutageYawPrelockMode mode = GnssOutageYawPrelockMode::kNone;
 
     if (std::abs(yaw_error_rad) <=
         config_.gnss_outage_entry_yaw_prelock_hard_lock_max_yaw_error_rad) {
-        corrected_yaw_rad = last_gnss_healthy_course_rad_;
+        corrected_yaw_rad = corrected_reference_yaw_rad;
         mode = GnssOutageYawPrelockMode::kHardLock;
     } else if (std::abs(yaw_error_rad) <=
                config_.gnss_outage_entry_yaw_prelock_blend_max_yaw_error_rad) {
@@ -2680,6 +2920,32 @@ VehicleEskf3D::GnssOutageYawPrelockMode VehicleEskf3D::ApplyGnssOutageEntryYawPr
     covariance_(kThetaZ, kThetaZ) = std::min(covariance_(kThetaZ, kThetaZ), prelock_variance);
     SyncBodyVelocityFromNominal();
     return mode;
+}
+
+double VehicleEskf3D::PredictedGnssCourseMeasurementRad() const {
+    const double predicted_yaw_rad = YawFromQuaternion(state_.q_nb);
+    const double yaw_mount_residual_rad =
+        config_.enable_yaw_mount_residual_state ? state_.yaw_mount_residual_rad : 0.0;
+    return NormalizeAngle(predicted_yaw_rad + yaw_mount_residual_rad);
+}
+
+double VehicleEskf3D::AdjustedGnssCourseReference(double raw_course_rad) const {
+    double corrected_course_rad = raw_course_rad;
+
+    // 第一阶段的优先级很明确：
+    // 1. 如果显式 yaw_mount_state 已经开启，就优先相信状态里的慢偏差
+    // 2. legacy 外层 feedback 只在“还没启用状态化”时继续工作
+    //
+    // 这样可以避免双重修正：
+    // - raw_course 先减一次 state
+    // - 又再减一次 legacy feedback
+    if (config_.enable_yaw_mount_residual_state) {
+        corrected_course_rad -= state_.yaw_mount_residual_rad;
+    } else if (gnss_course_yaw_reference_feedback_active_) {
+        corrected_course_rad -= gnss_course_yaw_reference_feedback_rad_;
+    }
+
+    return NormalizeAngle(corrected_course_rad);
 }
 
 void VehicleEskf3D::UpdateGnssHealthyCourseReference(
@@ -2739,52 +3005,17 @@ double VehicleEskf3D::CurrentGnssOutageDurationS(std::int64_t timestamp_ms) cons
     );
 }
 
-bool VehicleEskf3D::IsGnssRecoveryStableFix(const core::LocalGnssMeasurement& gnss) const {
-    if (!gnss.useful || !gnss.has_position) {
-        return false;
-    }
-
-    if (gnss.hdop > config_.gnss_recovery_max_hdop) {
-        return false;
-    }
-
-    if (gnss.satellites_used < config_.gnss_recovery_min_satellites) {
-        return false;
-    }
-
-    return true;
-}
-
-bool VehicleEskf3D::IsGnssReacquisitionCandidate(const core::LocalGnssMeasurement& gnss) const {
-    if (!gnss.useful || !gnss.has_position || !gnss.has_velocity) {
-        return false;
-    }
-
-    const double gnss_speed_mps = Norm(gnss.velocity_ned_mps);
-    if (gnss_speed_mps < config_.gnss_reacquire_min_speed_mps) {
-        return false;
-    }
-
-    if (gnss.hdop > config_.gnss_reacquire_max_hdop) {
-        return false;
-    }
-
-    if (gnss.satellites_used < config_.gnss_reacquire_min_satellites) {
-        return false;
-    }
-
-    return true;
-}
-
 void VehicleEskf3D::ApplyGnssReacquisitionReset(const core::LocalGnssMeasurement& gnss) {
     state_.position_ned_m = gnss.position_ned_m;
 
     if (gnss.has_velocity) {
         state_.velocity_ned_mps = gnss.velocity_ned_mps;
         if (Norm(gnss.velocity_ned_mps) >= config_.gnss_reacquire_min_speed_mps) {
+            const double raw_reacquire_course_rad =
+                std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x);
             state_.q_nb = ReplaceYawPreserveTilt(
                 state_.q_nb,
-                std::atan2(gnss.velocity_ned_mps.y, gnss.velocity_ned_mps.x)
+                AdjustedGnssCourseReference(raw_reacquire_course_rad)
             );
         }
     }
@@ -2795,7 +3026,7 @@ void VehicleEskf3D::ApplyGnssReacquisitionReset(const core::LocalGnssMeasurement
     ClearGnssOutage(gnss.timestamp_ms);
 
     if (config_.gnss_reacquire_reset_covariance) {
-        ResetCovariance();
+        ResetCovariancePreserveYawMountResidual();
     }
 }
 

@@ -80,6 +80,34 @@ struct VehicleEskf3DConfig {
     // IMU 平面内是否还绕重力方向转了一个角度，仍然会直接影响 yaw / wheel / NHC 的一致性。
     double imu_to_vehicle_yaw_rad{0.0};
 
+    // 是否启用“yaw 安装角小残差状态”，默认 false。
+    //
+    // 这一版先把它当成一个很克制的慢状态：
+    // 1. 它进入 GNSS course 量测模型
+    // 2. 它参与 outage pre-lock / reacq reset 的 yaw 参考修正
+    // 3. 它暂时不进入 IMU 连续传播链
+    //
+    // 大白话：
+    // - 先把“course 参考和内部 yaw 参考之间那点稳定小偏差”正式状态化
+    // - 但先别让它每一帧都去旋 IMU 外参
+    bool enable_yaw_mount_residual_state{false};
+
+    // yaw 安装角小残差的绝对限幅，默认 3 deg。
+    //
+    // 这个值不是“真实安装角一定不超过 3 deg”的物理结论，
+    // 而是当前第一阶段状态化的保险丝：
+    // - 既然它被定义成“小残差慢状态”
+    // - 就不希望它被单帧异常量测拉成一个大外参变量
+    double max_abs_yaw_mount_residual_rad{
+        3.0 * 3.14159265358979323846 / 180.0
+    };
+
+    // GNSS 重捕获 reset 时是否保留 yaw 小残差状态，默认 true。
+    //
+    // 位置、速度、yaw 在重捕获点被重置是合理的，
+    // 但 yaw 小残差代表的是“参考链里的慢偏差”，不应该因为一帧 GNSS 恢复就被当成无效。
+    bool preserve_yaw_mount_residual_on_gnss_reacquire_reset{true};
+
     // 是否启用“车辆约束参考点”和 IMU/GNSS 点之间的轻量 lever-arm 补偿，默认 true。
     //
     // 这里要区分两个点：
@@ -295,6 +323,16 @@ struct VehicleEskf3DConfig {
     // 相当于允许约 5% 的尺度误差，对未经精标的车载轮速是合理起点。
     double initial_odo_scale_std{0.05};
 
+    // 初始 yaw 安装角小残差标准差，默认 1.5 deg。
+    //
+    // 这个量级故意不大：
+    // - 它不是完整安装角 bundle
+    // - 只是一个小、慢、受限的参考链偏差状态
+    // - 既要允许它动起来，又不希望一上来就有很大的自由度
+    double initial_yaw_mount_residual_std_rad{
+        1.5 * 3.14159265358979323846 / 180.0
+    };
+
     // 离散传播过程噪声标准差。
     // 它们控制“在没有量测时，滤波器愿意让哪些状态随时间变得更不确定”。
 
@@ -327,6 +365,15 @@ struct VehicleEskf3DConfig {
     // 轮速比例因子随机游走 1e-4：
     // 默认认为尺度因子在单次回放中变化极慢，除非后续验证发现轮胎工况变化很强。
     double process_odo_scale_std{1e-4};
+
+    // yaw 安装角小残差随机游走，默认 0.02 deg / sqrt(s)。
+    //
+    // 这里强调它是“慢变量”：
+    // - 可以跟着长期工况和安装细节慢慢收敛
+    // - 但不应在短时间里像普通姿态误差那样快速乱跳
+    double process_yaw_mount_residual_std_rad{
+        0.02 * 3.14159265358979323846 / 180.0
+    };
 
     // 第一版量测噪声标准差。
     // 原则是：先按“autonomous GNSS + 低成本 MEMS + 车载轮速”保守建模。
@@ -973,7 +1020,8 @@ public:
     //   dtheta_x, dtheta_y, dtheta_z,
     //   dbg_x, dbg_y, dbg_z,
     //   dba_x, dba_y, dba_z,
-    //   ds_odo ]
+    //   ds_odo,
+    //   d_yaw_mount ]
     //
     // 这一版已经升级为完整 3D 姿态误差 + 三轴 gyro bias + 三轴 accel bias。
     // 这样做的直接收益是：
@@ -997,6 +1045,7 @@ public:
         kBiasAy = 13,
         kBiasAz = 14,
         kOdoScale = 15,
+        kYawMountResidual = 16,
     };
 
     explicit VehicleEskf3D(VehicleEskf3DConfig config = {});
@@ -1004,6 +1053,7 @@ public:
     void Reset();
     void Initialize(const core::NominalState3D& initial_state);
     void SetGnssAvailability(bool available, std::int64_t timestamp_ms);
+    void SetGnssCourseYawReferenceFeedback(double feedback_rad, bool active);
 
     core::ReplayStepResult Predict(const core::ImuSample& imu_sample);
     core::ReplayStepResult UpdateWheelSpeed(const core::WheelSpeedSample& wheel_sample);
@@ -1070,18 +1120,19 @@ private:
     };
 
     void ResetCovariance();
+    void ResetCovariancePreserveYawMountResidual();
     void PropagateCovariance(double dt_s);
     void ApplyErrorCorrection(const ErrorVector& dx);
     void ResetGnssHealthyCourseReferenceState();
     void ResetGnssReacquisitionCounters();
     void ResetGnssPositionAlignmentAssistState();
     void ResetGnssRecoveryWarmupState();
-    bool IsGnssRecoveryStableFix(const core::LocalGnssMeasurement& gnss) const;
-    bool IsGnssReacquisitionCandidate(const core::LocalGnssMeasurement& gnss) const;
     void ApplyGnssReacquisitionReset(const core::LocalGnssMeasurement& gnss);
     GnssOutageYawPrelockMode MarkGnssOutageStart(std::int64_t timestamp_ms);
     void ClearGnssOutage(std::int64_t timestamp_ms);
     GnssOutageYawPrelockMode ApplyGnssOutageEntryYawPrelock(std::int64_t timestamp_ms);
+    [[nodiscard]] double PredictedGnssCourseMeasurementRad() const;
+    [[nodiscard]] double AdjustedGnssCourseReference(double raw_course_rad) const;
     void UpdateGnssHealthyCourseReference(
         std::int64_t timestamp_ms,
         double course_rad,
@@ -1147,6 +1198,8 @@ private:
     double last_gnss_healthy_course_rad_{0.0};
     double last_gnss_healthy_course_delta_abs_rad_{0.0};
     double last_gnss_healthy_course_innovation_abs_rad_{0.0};
+    bool gnss_course_yaw_reference_feedback_active_{false};
+    double gnss_course_yaw_reference_feedback_rad_{0.0};
     bool gnss_outage_active_{false};
     std::int64_t last_gnss_healthy_course_timestamp_ms_{0};
     std::int64_t gnss_outage_start_timestamp_ms_{0};

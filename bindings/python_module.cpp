@@ -135,6 +135,7 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             }
         )
         .def_readwrite("odo_scale", &NominalState3D::odo_scale)
+        .def_readwrite("yaw_mount_residual_rad", &NominalState3D::yaw_mount_residual_rad)
         .def_readwrite("initialized", &NominalState3D::initialized);
 
     py::class_<UpdateUsageFlags>(module, "UpdateUsageFlags")
@@ -311,6 +312,26 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite(
             "yaw_mount_residual_estimate_rad",
             &FusionModeStatus::yaw_mount_residual_estimate_rad
+        )
+        .def_readwrite(
+            "yaw_mount_feedback_active",
+            &FusionModeStatus::yaw_mount_feedback_active
+        )
+        .def_readwrite(
+            "yaw_mount_feedback_rad",
+            &FusionModeStatus::yaw_mount_feedback_rad
+        )
+        .def_readwrite(
+            "yaw_mount_feedback_age_s",
+            &FusionModeStatus::yaw_mount_feedback_age_s
+        )
+        .def_readwrite(
+            "yaw_mount_state_rad",
+            &FusionModeStatus::yaw_mount_state_rad
+        )
+        .def_readwrite(
+            "yaw_mount_state_std_rad",
+            &FusionModeStatus::yaw_mount_state_std_rad
         );
 
     py::class_<FusionOutput>(module, "FusionOutput")
@@ -375,6 +396,26 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite(
             "yaw_mount_residual_estimator_max_abs_estimate_rad",
             &RealtimeFusionConfig::yaw_mount_residual_estimator_max_abs_estimate_rad
+        )
+        .def_readwrite(
+            "enable_yaw_mount_residual_feedback",
+            &RealtimeFusionConfig::enable_yaw_mount_residual_feedback
+        )
+        .def_readwrite(
+            "yaw_mount_residual_feedback_scale",
+            &RealtimeFusionConfig::yaw_mount_residual_feedback_scale
+        )
+        .def_readwrite(
+            "yaw_mount_residual_feedback_alpha",
+            &RealtimeFusionConfig::yaw_mount_residual_feedback_alpha
+        )
+        .def_readwrite(
+            "yaw_mount_residual_feedback_max_abs_rad",
+            &RealtimeFusionConfig::yaw_mount_residual_feedback_max_abs_rad
+        )
+        .def_readwrite(
+            "yaw_mount_residual_feedback_max_age_s",
+            &RealtimeFusionConfig::yaw_mount_residual_feedback_max_age_s
         );
 
     py::class_<VehicleEskf3DConfig>(module, "VehicleEskf3DConfig")
@@ -391,6 +432,18 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("imu_to_vehicle_roll_rad", &VehicleEskf3DConfig::imu_to_vehicle_roll_rad)
         .def_readwrite("imu_to_vehicle_pitch_rad", &VehicleEskf3DConfig::imu_to_vehicle_pitch_rad)
         .def_readwrite("imu_to_vehicle_yaw_rad", &VehicleEskf3DConfig::imu_to_vehicle_yaw_rad)
+        .def_readwrite(
+            "enable_yaw_mount_residual_state",
+            &VehicleEskf3DConfig::enable_yaw_mount_residual_state
+        )
+        .def_readwrite(
+            "max_abs_yaw_mount_residual_rad",
+            &VehicleEskf3DConfig::max_abs_yaw_mount_residual_rad
+        )
+        .def_readwrite(
+            "preserve_yaw_mount_residual_on_gnss_reacquire_reset",
+            &VehicleEskf3DConfig::preserve_yaw_mount_residual_on_gnss_reacquire_reset
+        )
         .def_readwrite(
             "enable_vehicle_reference_lever_arm_compensation",
             &VehicleEskf3DConfig::enable_vehicle_reference_lever_arm_compensation
@@ -463,12 +516,20 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("initial_bgz_std_radps", &VehicleEskf3DConfig::initial_bgz_std_radps)
         .def_readwrite("initial_ba_std_mps2", &VehicleEskf3DConfig::initial_ba_std_mps2)
         .def_readwrite("initial_odo_scale_std", &VehicleEskf3DConfig::initial_odo_scale_std)
+        .def_readwrite(
+            "initial_yaw_mount_residual_std_rad",
+            &VehicleEskf3DConfig::initial_yaw_mount_residual_std_rad
+        )
         .def_readwrite("process_position_std_m", &VehicleEskf3DConfig::process_position_std_m)
         .def_readwrite("process_velocity_std_mps", &VehicleEskf3DConfig::process_velocity_std_mps)
         .def_readwrite("process_attitude_std_rad", &VehicleEskf3DConfig::process_attitude_std_rad)
         .def_readwrite("process_bgz_std_radps", &VehicleEskf3DConfig::process_bgz_std_radps)
         .def_readwrite("process_ba_std_mps2", &VehicleEskf3DConfig::process_ba_std_mps2)
         .def_readwrite("process_odo_scale_std", &VehicleEskf3DConfig::process_odo_scale_std)
+        .def_readwrite(
+            "process_yaw_mount_residual_std_rad",
+            &VehicleEskf3DConfig::process_yaw_mount_residual_std_rad
+        )
         .def_readwrite("gnss_position_std_m", &VehicleEskf3DConfig::gnss_position_std_m)
         .def_readwrite("gnss_velocity_std_mps", &VehicleEskf3DConfig::gnss_velocity_std_mps)
         .def_readwrite("gnss_course_std_rad", &VehicleEskf3DConfig::gnss_course_std_rad)

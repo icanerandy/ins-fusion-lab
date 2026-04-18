@@ -8,7 +8,7 @@
 
 namespace ins_fusion::core {
 
-inline constexpr std::size_t kVehicleEskfErrorStateDim = 16;
+inline constexpr std::size_t kVehicleEskfErrorStateDim = 17;
 
 struct Vector3 {
     double x{0.0};
@@ -82,6 +82,19 @@ struct NominalState3D {
     Vector3 gyro_bias_radps{};
     Vector3 accel_bias_mps2{};
     double odo_scale{1.0};
+    // 第一阶段先把它定义成“GNSS course / yaw 参考链的小偏差状态”。
+    //
+    // 这里故意不把它直接解释成“完整安装角外参已经在线标定好了”，
+    // 因为当前版本还没有把它接进 IMU 连续传播链。
+    // 这一版它主要服务三件事：
+    // 1. GNSS course 伪航向量测
+    // 2. GNSS outage 入口 pre-lock
+    // 3. GNSS 恢复后的 reacq reset
+    //
+    // 大白话：
+    // - 先把“course 参考和内部 yaw 参考之间那点慢偏差”正式建成一个状态
+    // - 但先别让它每一帧都去改 IMU 外参旋转
+    double yaw_mount_residual_rad{0.0};
     bool initialized{false};
 };
 
@@ -259,6 +272,12 @@ struct FusionModeStatus {
     bool yaw_mount_residual_valid{false};
     int yaw_mount_residual_consecutive_hits{0};
     double yaw_mount_residual_estimate_rad{0.0};
+    bool yaw_mount_feedback_active{false};
+    double yaw_mount_feedback_rad{0.0};
+    double yaw_mount_feedback_age_s{0.0};
+    // 这是滤波器内部显式状态，不再只是 RealtimeFusion 外层的观察量。
+    double yaw_mount_state_rad{0.0};
+    double yaw_mount_state_std_rad{0.0};
 };
 
 struct FusionOutput {

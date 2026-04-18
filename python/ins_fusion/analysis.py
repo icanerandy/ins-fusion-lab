@@ -708,6 +708,8 @@ def _step_to_row(
         "accel_bias_y_mps2": step.state.accel_bias_mps2.y,
         "accel_bias_z_mps2": step.state.accel_bias_mps2.z,
         "odo_scale": step.state.odo_scale,
+        "yaw_mount_state_rad": step.state.yaw_mount_residual_rad,
+        "yaw_mount_state_deg": math.degrees(step.state.yaw_mount_residual_rad),
         "forward_speed_mps": step.debug.current_forward_speed_mps,
         "lateral_speed_mps": step.debug.current_lateral_speed_mps,
         "vertical_speed_mps": step.debug.current_vertical_speed_mps,

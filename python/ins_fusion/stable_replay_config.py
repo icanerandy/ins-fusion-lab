@@ -235,6 +235,32 @@ def build_stable_replay_config(
     filter_config.imu_to_vehicle_yaw_rad = math.radians(
         env_float("INS_FUSION_IMU_TO_VEHICLE_YAW_DEG", -179.97)
     )
+    filter_config.enable_yaw_mount_residual_state = env_flag(
+        "INS_FUSION_ENABLE_YAW_MOUNT_RESIDUAL_STATE",
+        filter_config.enable_yaw_mount_residual_state,
+    )
+    filter_config.initial_yaw_mount_residual_std_rad = math.radians(
+        env_float(
+            "INS_FUSION_INITIAL_YAW_MOUNT_RESIDUAL_STD_DEG",
+            math.degrees(filter_config.initial_yaw_mount_residual_std_rad),
+        )
+    )
+    filter_config.process_yaw_mount_residual_std_rad = math.radians(
+        env_float(
+            "INS_FUSION_PROCESS_YAW_MOUNT_RESIDUAL_STD_DEG",
+            math.degrees(filter_config.process_yaw_mount_residual_std_rad),
+        )
+    )
+    filter_config.max_abs_yaw_mount_residual_rad = math.radians(
+        env_float(
+            "INS_FUSION_MAX_ABS_YAW_MOUNT_RESIDUAL_DEG",
+            math.degrees(filter_config.max_abs_yaw_mount_residual_rad),
+        )
+    )
+    filter_config.preserve_yaw_mount_residual_on_gnss_reacquire_reset = env_flag(
+        "INS_FUSION_PRESERVE_YAW_MOUNT_RESIDUAL_ON_REACQ_RESET",
+        filter_config.preserve_yaw_mount_residual_on_gnss_reacquire_reset,
+    )
 
     filter_config.enable_vehicle_reference_lever_arm_compensation = env_flag(
         "INS_FUSION_ENABLE_LEVER_ARM_COMPENSATION",
@@ -398,6 +424,7 @@ def describe_replay_config(config: cpp.ReplayRunnerConfig) -> str:
         f"static_tilt={config.filter.enable_static_tilt_update}, "
         f"static_bias_blend={config.filter.enable_static_gyro_bias_blend}, "
         f"yaw_only_course={config.filter.enable_gnss_course_yaw_only_update}, "
+        f"yaw_mount_state={config.filter.enable_yaw_mount_residual_state}, "
         f"wheel_reject_speed_mps={config.filter.wheel_reject_speed_mps:.2f}, "
         "imu_to_vehicle_deg="
         f"({math.degrees(config.filter.imu_to_vehicle_roll_rad):.2f}, "

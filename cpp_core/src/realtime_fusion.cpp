@@ -161,9 +161,15 @@ void RealtimeFusion::Reset() {
     has_last_motion_context_ = false;
     yaw_mount_residual_estimate_rad_ = 0.0;
     yaw_mount_residual_consecutive_hits_ = 0;
+    yaw_mount_feedback_active_ = false;
+    yaw_mount_feedback_rad_ = 0.0;
+    yaw_mount_feedback_timestamp_ms_ = 0;
 }
 
 core::FusionOutput RealtimeFusion::ProcessImu(const core::ImuSample& imu_sample) {
+    RefreshYawMountResidualFeedback(imu_sample.timestamp_ms);
+    PushYawMountResidualFeedbackToFilter();
+
     auto merged = filter_.Predict(imu_sample);
     if (has_latest_wheel_sample_ && config_.enable_nhc) {
         merged = MergeResults(
@@ -184,6 +190,9 @@ core::FusionOutput RealtimeFusion::ProcessImu(const core::ImuSample& imu_sample)
 }
 
 core::FusionOutput RealtimeFusion::ProcessWheelSpeed(const core::WheelSpeedSample& wheel_sample) {
+    RefreshYawMountResidualFeedback(wheel_sample.timestamp_ms);
+    PushYawMountResidualFeedbackToFilter();
+
     latest_wheel_sample_ = wheel_sample;
     has_latest_wheel_sample_ = true;
 
@@ -201,6 +210,19 @@ core::FusionOutput RealtimeFusion::ProcessWheelSpeed(const core::WheelSpeedSampl
 }
 
 core::FusionOutput RealtimeFusion::ProcessGnss(const core::LocalGnssMeasurement& gnss) {
+    // 先把“上一时刻已经确认有效的慢反馈”推给底层滤波器。
+    //
+    // 这样能保证：
+    // 1. 当前这帧 GNSS 如果正好触发 outage-entry pre-lock / re-acquire reset，
+    //    用到的是上一阶段已经积累好的慢反馈
+    // 2. 同一帧新算出来的残差，不会立刻反作用到自己这一帧
+    //
+    // 大白话：
+    // - 这一帧先用旧结论
+    // - 新结论留给下一帧再用
+    RefreshYawMountResidualFeedback(gnss.timestamp_ms);
+    PushYawMountResidualFeedbackToFilter();
+
     core::ReplayStepResult result{};
     if (config_.enable_gnss_position_update) {
         result = filter_.UpdateGnssPosition(gnss);
@@ -212,8 +234,11 @@ core::FusionOutput RealtimeFusion::ProcessGnss(const core::LocalGnssMeasurement&
     }
     last_output_ = BuildOutput(core::FusionInputKind::kGnssPosition, result);
 
+    const bool allow_legacy_yaw_mount_path =
+        !config_.filter.enable_yaw_mount_residual_state;
     bool residual_candidate = false;
-    if (config_.enable_yaw_mount_residual_estimator &&
+    if (allow_legacy_yaw_mount_path &&
+        config_.enable_yaw_mount_residual_estimator &&
         result.debug.gnss_course.accepted &&
         gnss.has_velocity &&
         has_last_motion_context_ &&
@@ -258,9 +283,24 @@ core::FusionOutput RealtimeFusion::ProcessGnss(const core::LocalGnssMeasurement&
         } else {
             yaw_mount_residual_consecutive_hits_ = 0;
         }
-    } else if (config_.enable_yaw_mount_residual_estimator) {
+    } else if (allow_legacy_yaw_mount_path &&
+               config_.enable_yaw_mount_residual_estimator) {
+        yaw_mount_residual_consecutive_hits_ = 0;
+    } else if (!allow_legacy_yaw_mount_path) {
+        // 一旦显式 yaw_mount_state 开启，就先把 legacy 估计链整体关掉。
+        //
+        // 原因很直接：
+        // - 当前阶段不希望“同一条慢偏差”既在滤波器状态里修一次
+        // - 又在 RealtimeFusion 外层 feedback 里再修一次
+        //
+        // 先明确单一路径，等后面真要做 state-vs-legacy 对照时，
+        // 再单独给观察模式加开关。
+        yaw_mount_residual_estimate_rad_ = 0.0;
         yaw_mount_residual_consecutive_hits_ = 0;
     }
+
+    UpdateYawMountResidualFeedback(gnss.timestamp_ms);
+    PushYawMountResidualFeedbackToFilter();
 
     last_output_.mode.yaw_mount_residual_candidate = residual_candidate;
     last_output_.mode.yaw_mount_residual_consecutive_hits =
@@ -270,6 +310,27 @@ core::FusionOutput RealtimeFusion::ProcessGnss(const core::LocalGnssMeasurement&
         config_.yaw_mount_residual_estimator_min_consecutive_hits;
     last_output_.mode.yaw_mount_residual_estimate_rad =
         yaw_mount_residual_estimate_rad_;
+    last_output_.mode.yaw_mount_feedback_active = yaw_mount_feedback_active_;
+    last_output_.mode.yaw_mount_feedback_rad = yaw_mount_feedback_rad_;
+    if (yaw_mount_feedback_active_ && yaw_mount_feedback_timestamp_ms_ > 0) {
+        last_output_.mode.yaw_mount_feedback_age_s = std::max(
+            0.0,
+            static_cast<double>(gnss.timestamp_ms - yaw_mount_feedback_timestamp_ms_) * 1e-3
+        );
+    } else {
+        last_output_.mode.yaw_mount_feedback_age_s = 0.0;
+    }
+    last_output_.mode.yaw_mount_state_rad = filter_.state().yaw_mount_residual_rad;
+    last_output_.mode.yaw_mount_state_std_rad =
+        config_.filter.enable_yaw_mount_residual_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kYawMountResidual,
+                      nav::VehicleEskf3D::kYawMountResidual
+                  ),
+                  0.0
+              ))
+            : 0.0;
     return last_output_;
 }
 
@@ -287,6 +348,83 @@ core::FusionModeStatus RealtimeFusion::current_mode() const {
 
 const nav::VehicleEskf3D& RealtimeFusion::filter() const {
     return filter_;
+}
+
+void RealtimeFusion::RefreshYawMountResidualFeedback(std::int64_t timestamp_ms) {
+    if (!config_.enable_yaw_mount_residual_feedback ||
+        config_.filter.enable_yaw_mount_residual_state) {
+        yaw_mount_feedback_active_ = false;
+        yaw_mount_feedback_rad_ = 0.0;
+        yaw_mount_feedback_timestamp_ms_ = 0;
+        return;
+    }
+
+    if (!yaw_mount_feedback_active_ || yaw_mount_feedback_timestamp_ms_ <= 0) {
+        return;
+    }
+
+    const double age_s = std::max(
+        0.0,
+        static_cast<double>(timestamp_ms - yaw_mount_feedback_timestamp_ms_) * 1e-3
+    );
+    if (age_s > config_.yaw_mount_residual_feedback_max_age_s) {
+        yaw_mount_feedback_active_ = false;
+        yaw_mount_feedback_rad_ = 0.0;
+        yaw_mount_feedback_timestamp_ms_ = 0;
+    }
+}
+
+void RealtimeFusion::UpdateYawMountResidualFeedback(std::int64_t timestamp_ms) {
+    if (!config_.enable_yaw_mount_residual_feedback ||
+        config_.filter.enable_yaw_mount_residual_state) {
+        yaw_mount_feedback_active_ = false;
+        yaw_mount_feedback_rad_ = 0.0;
+        yaw_mount_feedback_timestamp_ms_ = 0;
+        return;
+    }
+
+    if (yaw_mount_residual_consecutive_hits_ <
+        config_.yaw_mount_residual_estimator_min_consecutive_hits) {
+        return;
+    }
+
+    const double target_feedback_rad = std::clamp(
+        std::clamp(config_.yaw_mount_residual_feedback_scale, 0.0, 1.0) *
+            yaw_mount_residual_estimate_rad_,
+        -config_.yaw_mount_residual_feedback_max_abs_rad,
+        config_.yaw_mount_residual_feedback_max_abs_rad
+    );
+    const double alpha = std::clamp(
+        config_.yaw_mount_residual_feedback_alpha,
+        0.0,
+        1.0
+    );
+
+    if (!yaw_mount_feedback_active_ || yaw_mount_feedback_timestamp_ms_ <= 0) {
+        yaw_mount_feedback_rad_ = target_feedback_rad;
+    } else {
+        yaw_mount_feedback_rad_ =
+            (1.0 - alpha) * yaw_mount_feedback_rad_ +
+            alpha * target_feedback_rad;
+        yaw_mount_feedback_rad_ = std::clamp(
+            yaw_mount_feedback_rad_,
+            -config_.yaw_mount_residual_feedback_max_abs_rad,
+            config_.yaw_mount_residual_feedback_max_abs_rad
+        );
+    }
+
+    yaw_mount_feedback_active_ = true;
+    yaw_mount_feedback_timestamp_ms_ = timestamp_ms;
+}
+
+void RealtimeFusion::PushYawMountResidualFeedbackToFilter() {
+    const bool legacy_feedback_active =
+        !config_.filter.enable_yaw_mount_residual_state &&
+        yaw_mount_feedback_active_;
+    filter_.SetGnssCourseYawReferenceFeedback(
+        legacy_feedback_active ? yaw_mount_feedback_rad_ : 0.0,
+        legacy_feedback_active
+    );
 }
 
 core::FusionOutput RealtimeFusion::BuildOutput(
@@ -327,6 +465,27 @@ core::FusionOutput RealtimeFusion::BuildOutput(
         yaw_mount_residual_consecutive_hits_ >=
         config_.yaw_mount_residual_estimator_min_consecutive_hits;
     output.mode.yaw_mount_residual_estimate_rad = yaw_mount_residual_estimate_rad_;
+    output.mode.yaw_mount_feedback_active = yaw_mount_feedback_active_;
+    output.mode.yaw_mount_feedback_rad = yaw_mount_feedback_rad_;
+    output.mode.yaw_mount_state_rad = state.yaw_mount_residual_rad;
+    output.mode.yaw_mount_state_std_rad =
+        config_.filter.enable_yaw_mount_residual_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kYawMountResidual,
+                      nav::VehicleEskf3D::kYawMountResidual
+                  ),
+                  0.0
+              ))
+            : 0.0;
+    if (yaw_mount_feedback_active_ && yaw_mount_feedback_timestamp_ms_ > 0) {
+        output.mode.yaw_mount_feedback_age_s = std::max(
+            0.0,
+            static_cast<double>(state.timestamp_ms - yaw_mount_feedback_timestamp_ms_) * 1e-3
+        );
+    } else {
+        output.mode.yaw_mount_feedback_age_s = 0.0;
+    }
     return output;
 }
 

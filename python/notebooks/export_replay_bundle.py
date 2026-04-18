@@ -29,7 +29,11 @@ from ins_fusion.analysis import (
     history_to_dataframe,
     run_log_files,
 )
-from ins_fusion.stable_replay_config import build_stable_replay_config, describe_replay_config
+from ins_fusion.stable_replay_config import (
+    build_stable_realtime_fusion_config,
+    build_stable_replay_config,
+    describe_replay_config,
+)
 
 
 WHEEL_SPEED_LOG = Path("/Users/icaner/Downloads/log/J2E_carspeed.txt")
@@ -103,6 +107,7 @@ def _build_output_paths(output_dir: Path) -> dict[str, Path]:
         "heading_speed_plot": output_dir / "heading_speed_overview.png",
         "innovation_plot": output_dir / "innovation_overview.png",
         "mode_policy_plot": output_dir / "mode_policy_overview.png",
+        "yaw_mount_residual_plot": output_dir / "yaw_mount_residual_overview.png",
     }
 
 
@@ -139,6 +144,125 @@ def _build_dedup_dataframe(history) -> pd.DataFrame:
         .reset_index(drop=True)
     )
     return dedup_df
+
+
+def _build_realtime_yaw_mount_dataframe(history: cpp.FusionHistory) -> pd.DataFrame:
+    """把 RealtimeFusion 的在线 yaw 小残差输出整理成可合并的表。
+
+    这里单独再跑一遍 RealtimeFusion，不是为了替代主回放，而是为了把
+    “安装角 yaw 小残差”这条实验观察量也塞进统一导出包里。
+
+    这样做的实际意义是：
+    1. 每次导出时都能顺手看到这条量，不再额外跑单独脚本
+    2. 先把它变成稳定的常规观察量
+    3. 先观察它是否长期稳定，再决定未来要不要反馈回主滤波器
+    """
+
+    rows: list[dict[str, object]] = []
+    for event_index, output in enumerate(history.outputs):
+        rows.append(
+            {
+                "event_index": event_index,
+                "timestamp_ms": output.solution.timestamp_ms,
+                "yaw_mount_residual_candidate": output.mode.yaw_mount_residual_candidate,
+                "yaw_mount_residual_valid": output.mode.yaw_mount_residual_valid,
+                "yaw_mount_residual_consecutive_hits": (
+                    output.mode.yaw_mount_residual_consecutive_hits
+                ),
+                "yaw_mount_residual_estimate_rad": output.mode.yaw_mount_residual_estimate_rad,
+                "yaw_mount_residual_estimate_deg": math.degrees(
+                    output.mode.yaw_mount_residual_estimate_rad
+                ),
+                "yaw_mount_state_rad": output.mode.yaw_mount_state_rad,
+                "yaw_mount_state_deg": math.degrees(output.mode.yaw_mount_state_rad),
+                "yaw_mount_state_std_rad": output.mode.yaw_mount_state_std_rad,
+                "yaw_mount_state_std_deg": math.degrees(output.mode.yaw_mount_state_std_rad),
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame(
+            columns=[
+                "timestamp_ms",
+                "yaw_mount_residual_candidate",
+                "yaw_mount_residual_valid",
+                "yaw_mount_residual_consecutive_hits",
+                "yaw_mount_residual_estimate_rad",
+                "yaw_mount_residual_estimate_deg",
+                "yaw_mount_state_rad",
+                "yaw_mount_state_deg",
+                "yaw_mount_state_std_rad",
+                "yaw_mount_state_std_deg",
+            ]
+        )
+
+    return (
+        pd.DataFrame(rows)
+        .sort_values(["timestamp_ms", "event_index"])
+        .drop_duplicates(subset=["timestamp_ms"], keep="last")
+        .drop(columns=["event_index"])
+        .reset_index(drop=True)
+    )
+
+
+def _merge_yaw_mount_residual_columns(
+    fused_df: pd.DataFrame,
+    yaw_mount_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """把在线 yaw 小残差观察量按时间戳并回主导出表。
+
+    主回放表和 RealtimeFusion 表都来自同一批事件流，但它们职责不同：
+    - 主回放表：看主滤波器状态、创新、门控
+    - RealtimeFusion 表：补充上层在线观察量
+
+    这里用 timestamp 做 left merge，保证不影响现有主导出内容。
+    """
+
+    # `history_to_dataframe()` 现在已经直接导出了 yaw_mount_state_rad/deg。
+    # 因此这里不能再把同名列整表 merge 进来，否则 pandas 会自动改成
+    # `_x/_y` 后缀，后面的调试摘要再按原列名取值就会 KeyError。
+    #
+    # 这里的原则是：
+    # 1. 主回放表里已经有的列，优先保留主回放表版本
+    # 2. RealtimeFusion 只补“主回放表还没有”的上层观察量
+    # 3. 对当前链路来说，最关键的新补充是：
+    #    - candidate / valid / consecutive_hits / legacy estimate
+    #    - yaw_mount_state_std
+    if yaw_mount_df.empty:
+        merged_df = fused_df.copy()
+    else:
+        columns_to_merge = [
+            "timestamp_ms",
+            *[
+                column
+                for column in yaw_mount_df.columns
+                if column != "timestamp_ms" and column not in fused_df.columns
+            ],
+        ]
+        merged_df = fused_df.merge(
+            yaw_mount_df[columns_to_merge],
+            on="timestamp_ms",
+            how="left",
+        )
+
+    # 合并后没有命中的行，统一补成“未触发/零值”，
+    # 这样后面的摘要统计和画图逻辑就不用到处判空。
+    fill_specs = {
+        "yaw_mount_residual_candidate": (False, bool),
+        "yaw_mount_residual_valid": (False, bool),
+        "yaw_mount_residual_consecutive_hits": (0, int),
+        "yaw_mount_residual_estimate_rad": (0.0, float),
+        "yaw_mount_residual_estimate_deg": (0.0, float),
+        "yaw_mount_state_rad": (0.0, float),
+        "yaw_mount_state_deg": (0.0, float),
+        "yaw_mount_state_std_rad": (0.0, float),
+        "yaw_mount_state_std_deg": (0.0, float),
+    }
+    for column, (default_value, dtype) in fill_specs.items():
+        if column not in merged_df.columns:
+            merged_df[column] = default_value
+        merged_df[column] = merged_df[column].fillna(default_value).astype(dtype)
+    return merged_df
 
 
 def _append_latlon_columns(
@@ -425,6 +549,113 @@ def _plot_mode_policy_overview(fused_df: pd.DataFrame, output_path: Path) -> Non
     plt.close(figure)
 
 
+def _plot_yaw_mount_residual_overview(
+    fused_df: pd.DataFrame,
+    output_path: Path,
+) -> None:
+    """给在线 yaw 小残差做一张统一总览图。
+
+    这张图是后面排查“航向慢偏到底是不是安装角小误差在作怪”的入口图：
+    - 第一幅看估计值本身有没有慢慢漂到一个稳定偏差
+    - 第二幅看连续命中数有没有真正积累起来
+    - 第三幅看它是在什么工况下被允许观察的
+    """
+
+    _prepare_matplotlib_cache_dir()
+    _configure_matplotlib_fonts()
+    import matplotlib.pyplot as plt
+
+    figure, axes = plt.subplots(3, 1, figsize=(14, 11), constrained_layout=True)
+
+    axes[0].plot(
+        fused_df["time_s"],
+        fused_df["yaw_mount_residual_estimate_deg"],
+        color="#1f77b4",
+        linewidth=1.2,
+        label="yaw residual estimate [deg]",
+    )
+    axes[0].plot(
+        fused_df["time_s"],
+        fused_df["yaw_mount_state_deg"],
+        color="#d62728",
+        linewidth=1.0,
+        label="yaw mount state [deg]",
+    )
+    if "yaw_mount_state_std_deg" in fused_df.columns:
+        axes[0].fill_between(
+            fused_df["time_s"],
+            fused_df["yaw_mount_state_deg"] - fused_df["yaw_mount_state_std_deg"],
+            fused_df["yaw_mount_state_deg"] + fused_df["yaw_mount_state_std_deg"],
+            color="#d62728",
+            alpha=0.12,
+            label="state ±1σ",
+        )
+    candidate_df = fused_df[fused_df["yaw_mount_residual_candidate"]]
+    valid_df = fused_df[fused_df["yaw_mount_residual_valid"]]
+    if not candidate_df.empty:
+        axes[0].scatter(
+            candidate_df["time_s"],
+            candidate_df["yaw_mount_residual_estimate_deg"],
+            s=10,
+            c="#ff7f0e",
+            label="candidate",
+        )
+    if not valid_df.empty:
+        axes[0].scatter(
+            valid_df["time_s"],
+            valid_df["yaw_mount_residual_estimate_deg"],
+            s=12,
+            c="#2ca02c",
+            label="valid",
+        )
+    axes[0].set_title("在线 yaw 安装角小残差估计")
+    axes[0].set_xlabel("Time [s]")
+    axes[0].set_ylabel("Estimate [deg]")
+    axes[0].grid(True, alpha=0.3)
+    axes[0].legend(loc="best")
+
+    axes[1].plot(
+        fused_df["time_s"],
+        fused_df["yaw_mount_residual_consecutive_hits"],
+        color="#9467bd",
+        label="consecutive hits",
+    )
+    axes[1].set_title("连续命中计数")
+    axes[1].set_xlabel("Time [s]")
+    axes[1].set_ylabel("Count")
+    axes[1].grid(True, alpha=0.3)
+    axes[1].legend(loc="best")
+
+    axes[2].plot(
+        fused_df["time_s"],
+        fused_df["yaw_mount_residual_candidate"].astype(float),
+        label="candidate",
+    )
+    axes[2].plot(
+        fused_df["time_s"],
+        fused_df["yaw_mount_residual_valid"].astype(float),
+        label="valid",
+    )
+    axes[2].plot(
+        fused_df["time_s"],
+        fused_df["gnss_course_accepted"].astype(float),
+        label="gnss_course_accepted",
+    )
+    axes[2].plot(
+        fused_df["time_s"],
+        fused_df["ctx_high_dynamic_turn"].astype(float),
+        label="ctx_high_dynamic_turn",
+    )
+    axes[2].set_title("门控状态总览")
+    axes[2].set_xlabel("Time [s]")
+    axes[2].set_ylim(-0.1, 1.2)
+    axes[2].grid(True, alpha=0.3)
+    axes[2].legend(loc="best")
+
+    figure.savefig(output_path, dpi=150)
+    plt.close(figure)
+
+
 def main() -> None:
     args = _parse_args()
     output_dir = _resolve_output_dir(args)
@@ -443,18 +674,37 @@ def main() -> None:
     )
     ref_fix = _find_reference_fix(dataset)
 
-    print("[2/4] 回放当前稳定配置...", flush=True)
+    print("[2/5] 回放当前稳定配置...", flush=True)
     history = run_log_files(args.wheel_log, args.imu_log, args.gnss_log, config)
 
-    print("[3/4] 构建去重后的导出表...", flush=True)
+    print("[3/5] 在线回放 yaw 小残差观察量...", flush=True)
+    realtime_config = build_stable_realtime_fusion_config()
+    realtime_config.enable_yaw_mount_residual_estimator = True
+    yaw_mount_state_enabled = realtime_config.filter.enable_yaw_mount_residual_state
+    legacy_estimator_effective = (
+        realtime_config.enable_yaw_mount_residual_estimator and
+        (not yaw_mount_state_enabled)
+    )
+    realtime_history = cpp.run_realtime_fusion_log_files(
+        str(args.wheel_log),
+        str(args.imu_log),
+        str(args.gnss_log),
+        realtime_config,
+        False,
+        50000,
+    )
+
+    print("[4/5] 构建去重后的导出表...", flush=True)
     dedup_df = _build_dedup_dataframe(history)
+    yaw_mount_df = _build_realtime_yaw_mount_dataframe(realtime_history)
+    dedup_df = _merge_yaw_mount_residual_columns(dedup_df, yaw_mount_df)
     dedup_df = _append_latlon_columns(
         dedup_df,
         ref_lat_deg=ref_fix.latitude_deg,
         ref_lon_deg=ref_fix.longitude_deg,
     )
 
-    print("[4/4] 导出文件与基础图...", flush=True)
+    print("[5/5] 导出文件与基础图...", flush=True)
     dedup_df.to_csv(output_paths["fused_dedup_csv"], index=False)
     dedup_df[
         [
@@ -478,6 +728,12 @@ def main() -> None:
         _plot_heading_speed_overview(dedup_df, output_paths["heading_speed_plot"])
         _plot_innovation_overview(dedup_df, output_paths["innovation_plot"])
         _plot_mode_policy_overview(dedup_df, output_paths["mode_policy_plot"])
+        _plot_yaw_mount_residual_overview(
+            dedup_df,
+            output_paths["yaw_mount_residual_plot"],
+        )
+
+    valid_yaw_mount_df = dedup_df[dedup_df["yaw_mount_residual_valid"]].copy()
 
     summary_lines = [
         "=== 回放结果导出包摘要 ===",
@@ -498,6 +754,34 @@ def main() -> None:
         f"- nhc_apply_count: {int(dedup_df['nhc_applied'].sum())}",
         f"- static_apply_count: {int(dedup_df['static_zero_applied'].sum())}",
         f"- measurement_rejected_count: {int(dedup_df['measurement_rejected'].sum())}",
+        f"- yaw_mount_state_enabled: {yaw_mount_state_enabled}",
+        f"- legacy_estimator_requested: {realtime_config.enable_yaw_mount_residual_estimator}",
+        f"- legacy_estimator_effective: {legacy_estimator_effective}",
+        (
+            "- legacy_estimator_disabled_reason: yaw_mount_state_enabled"
+            if realtime_config.enable_yaw_mount_residual_estimator and not legacy_estimator_effective
+            else "- legacy_estimator_disabled_reason: none"
+        ),
+        f"- yaw_mount_residual_candidate_count: {int(dedup_df['yaw_mount_residual_candidate'].sum())}",
+        f"- yaw_mount_residual_valid_count: {int(dedup_df['yaw_mount_residual_valid'].sum())}",
+        f"- yaw_mount_residual_estimate_mean_deg: {dedup_df['yaw_mount_residual_estimate_deg'].mean():.3f}",
+        f"- yaw_mount_residual_estimate_std_deg: {dedup_df['yaw_mount_residual_estimate_deg'].std():.3f}",
+        f"- yaw_mount_residual_estimate_abs_max_deg: {dedup_df['yaw_mount_residual_estimate_deg'].abs().max():.3f}",
+        f"- yaw_mount_state_mean_deg: {dedup_df['yaw_mount_state_deg'].mean():.3f}",
+        f"- yaw_mount_state_std_deg: {dedup_df['yaw_mount_state_deg'].std():.3f}",
+        f"- yaw_mount_state_abs_max_deg: {dedup_df['yaw_mount_state_deg'].abs().max():.3f}",
+        (
+            "- yaw_mount_residual_valid_estimate_mean_deg: "
+            f"{valid_yaw_mount_df['yaw_mount_residual_estimate_deg'].mean():.3f}"
+            if not valid_yaw_mount_df.empty
+            else "- yaw_mount_residual_valid_estimate_mean_deg: nan"
+        ),
+        (
+            "- yaw_mount_residual_valid_estimate_std_deg: "
+            f"{valid_yaw_mount_df['yaw_mount_residual_estimate_deg'].std():.3f}"
+            if not valid_yaw_mount_df.empty
+            else "- yaw_mount_residual_valid_estimate_std_deg: nan"
+        ),
         f"- output_csv: {output_paths['fused_dedup_csv']}",
         f"- output_latlon_csv: {output_paths['fused_latlon_csv']}",
         f"- output_latlon_txt: {output_paths['fused_latlon_txt']}",
@@ -505,6 +789,10 @@ def main() -> None:
         f"- heading_speed_plot: {output_paths['heading_speed_plot'] if not args.skip_plots else 'skipped'}",
         f"- innovation_plot: {output_paths['innovation_plot'] if not args.skip_plots else 'skipped'}",
         f"- mode_policy_plot: {output_paths['mode_policy_plot'] if not args.skip_plots else 'skipped'}",
+        (
+            f"- yaw_mount_residual_plot: {output_paths['yaw_mount_residual_plot']}"
+            if not args.skip_plots else "- yaw_mount_residual_plot: skipped"
+        ),
         f"- total_elapsed_s: {time.perf_counter() - total_start:.1f}",
     ]
     summary_text = "\n".join(summary_lines) + "\n"

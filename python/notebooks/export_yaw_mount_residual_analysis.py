@@ -65,6 +65,12 @@ def _build_output_paths(output_dir: Path) -> dict[str, Path]:
     }
 
 
+def _safe_abs_quantile(series: pd.Series, quantile: float) -> float:
+    if series.empty:
+        return float("nan")
+    return float(series.abs().quantile(quantile))
+
+
 def _output_to_row(output, *, event_index: int, base_timestamp_ms: int) -> dict[str, object]:
     gnss_speed_mps = math.sqrt(
         output.debug.gnss_velocity.measured.x * output.debug.gnss_velocity.measured.x +
@@ -80,6 +86,10 @@ def _output_to_row(output, *, event_index: int, base_timestamp_ms: int) -> dict[
         "yaw_mount_residual_consecutive_hits": output.mode.yaw_mount_residual_consecutive_hits,
         "yaw_mount_residual_estimate_rad": output.mode.yaw_mount_residual_estimate_rad,
         "yaw_mount_residual_estimate_deg": math.degrees(output.mode.yaw_mount_residual_estimate_rad),
+        "yaw_mount_state_rad": output.mode.yaw_mount_state_rad,
+        "yaw_mount_state_deg": math.degrees(output.mode.yaw_mount_state_rad),
+        "yaw_mount_state_std_rad": output.mode.yaw_mount_state_std_rad,
+        "yaw_mount_state_std_deg": math.degrees(output.mode.yaw_mount_state_std_rad),
         "yaw_rad": output.solution.yaw_rad,
         "forward_speed_mps": output.solution.forward_speed_mps,
         "wheel_speed_mps": output.debug.motion_context.wheel_speed_mps,
@@ -108,6 +118,21 @@ def _plot_estimate_overview(full_df: pd.DataFrame, output_path: Path) -> None:
         color="#1f77b4",
         linewidth=1.2,
         label="yaw residual estimate [deg]",
+    )
+    axes[0].plot(
+        full_df["time_s"],
+        full_df["yaw_mount_state_deg"],
+        color="#d62728",
+        linewidth=1.0,
+        label="yaw mount state [deg]",
+    )
+    axes[0].fill_between(
+        full_df["time_s"],
+        full_df["yaw_mount_state_deg"] - full_df["yaw_mount_state_std_deg"],
+        full_df["yaw_mount_state_deg"] + full_df["yaw_mount_state_std_deg"],
+        color="#d62728",
+        alpha=0.12,
+        label="state ±1σ",
     )
     candidate_df = full_df[full_df["yaw_mount_residual_candidate"]]
     valid_df = full_df[full_df["yaw_mount_residual_valid"]]
@@ -240,15 +265,24 @@ def _plot_gating_overview(full_df: pd.DataFrame, output_path: Path) -> None:
 
 def main() -> None:
     total_start = time.perf_counter()
+    args = _parse_args()
+    output_dir = _resolve_output_dir(args)
+    output_paths = _build_output_paths(output_dir)
+
     config = build_stable_realtime_fusion_config()
     config.enable_yaw_mount_residual_estimator = True
+    yaw_mount_state_enabled = config.filter.enable_yaw_mount_residual_state
+    legacy_estimator_effective = (
+        config.enable_yaw_mount_residual_estimator and
+        (not yaw_mount_state_enabled)
+    )
 
-    print(f"[config] {describe_replay_config(build_stable_realtime_fusion_config())}", flush=True)
+    print(f"[config] {describe_replay_config(config)}", flush=True)
     print("[1/3] 在线逐条处理事件...", flush=True)
     history = cpp.run_realtime_fusion_log_files(
-        str(WHEEL_SPEED_LOG),
-        str(IMU_LOG),
-        str(GNSS_JSON_LOG),
+        str(args.wheel_log),
+        str(args.imu_log),
+        str(args.gnss_log),
         config,
         True,
         50000,
@@ -270,37 +304,51 @@ def main() -> None:
     full_df = pd.DataFrame(rows)
     gnss_df = full_df[full_df["input_kind"] == "GNSS_POSITION"].copy()
 
-    output_dir = PROJECT_ROOT / "artifacts" / "yaw_mount_residual_analysis"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    full_csv_path = output_dir / "yaw_mount_residual_full.csv"
-    gnss_csv_path = output_dir / "yaw_mount_residual_gnss_only.csv"
-    summary_path = output_dir / "summary.txt"
-    estimate_plot_path = output_dir / "yaw_mount_residual_estimate.png"
-    innovation_plot_path = output_dir / "yaw_mount_residual_innovation.png"
-    speed_plot_path = output_dir / "yaw_mount_residual_speed.png"
-    gating_plot_path = output_dir / "yaw_mount_residual_gating.png"
-
-    full_df.to_csv(full_csv_path, index=False)
-    gnss_df.to_csv(gnss_csv_path, index=False)
+    full_df.to_csv(output_paths["full_csv"], index=False)
+    gnss_df.to_csv(output_paths["gnss_csv"], index=False)
 
     print("[3/3] 生成图和摘要 ...", flush=True)
-    _plot_estimate_overview(full_df, estimate_plot_path)
-    _plot_innovation_overview(gnss_df, innovation_plot_path)
-    _plot_speed_overview(full_df, speed_plot_path)
-    _plot_gating_overview(full_df, gating_plot_path)
+    _plot_estimate_overview(full_df, output_paths["estimate_plot"])
+    _plot_innovation_overview(gnss_df, output_paths["innovation_plot"])
+    _plot_speed_overview(full_df, output_paths["speed_plot"])
+    _plot_gating_overview(full_df, output_paths["gating_plot"])
 
     valid_df = full_df[full_df["yaw_mount_residual_valid"]].copy()
     candidate_df = full_df[full_df["yaw_mount_residual_candidate"]].copy()
+    state_series_deg = full_df["yaw_mount_state_deg"]
+    estimate_series_deg = full_df["yaw_mount_residual_estimate_deg"]
 
     summary_lines = [
         "=== 在线 yaw 小残差估计摘要 ===",
+        f"- config: {describe_replay_config(config)}",
+        f"- wheel_log: {args.wheel_log}",
+        f"- imu_log: {args.imu_log}",
+        f"- gnss_log: {args.gnss_log}",
+        f"- output_dir: {output_dir}",
+        f"- yaw_mount_state_enabled: {yaw_mount_state_enabled}",
+        f"- legacy_estimator_requested: {config.enable_yaw_mount_residual_estimator}",
+        f"- legacy_estimator_effective: {legacy_estimator_effective}",
+        (
+            "- legacy_estimator_disabled_reason: yaw_mount_state_enabled"
+            if config.enable_yaw_mount_residual_estimator and not legacy_estimator_effective
+            else "- legacy_estimator_disabled_reason: none"
+        ),
         f"- full_row_count: {len(full_df)}",
         f"- gnss_row_count: {len(gnss_df)}",
         f"- candidate_count: {len(candidate_df)}",
         f"- valid_count: {len(valid_df)}",
-        f"- estimate_mean_deg: {full_df['yaw_mount_residual_estimate_deg'].mean():.3f}",
-        f"- estimate_std_deg: {full_df['yaw_mount_residual_estimate_deg'].std():.3f}",
-        f"- estimate_abs_max_deg: {full_df['yaw_mount_residual_estimate_deg'].abs().max():.3f}",
+        f"- estimate_mean_deg: {estimate_series_deg.mean():.3f}",
+        f"- estimate_std_deg: {estimate_series_deg.std():.3f}",
+        f"- estimate_abs_max_deg: {estimate_series_deg.abs().max():.3f}",
+        f"- estimate_abs_p50_deg: {_safe_abs_quantile(estimate_series_deg, 0.50):.3f}",
+        f"- estimate_abs_p90_deg: {_safe_abs_quantile(estimate_series_deg, 0.90):.3f}",
+        f"- estimate_abs_p95_deg: {_safe_abs_quantile(estimate_series_deg, 0.95):.3f}",
+        f"- state_mean_deg: {state_series_deg.mean():.3f}",
+        f"- state_std_deg: {state_series_deg.std():.3f}",
+        f"- state_abs_max_deg: {state_series_deg.abs().max():.3f}",
+        f"- state_abs_p50_deg: {_safe_abs_quantile(state_series_deg, 0.50):.3f}",
+        f"- state_abs_p90_deg: {_safe_abs_quantile(state_series_deg, 0.90):.3f}",
+        f"- state_abs_p95_deg: {_safe_abs_quantile(state_series_deg, 0.95):.3f}",
         (
             f"- valid_estimate_mean_deg: {valid_df['yaw_mount_residual_estimate_deg'].mean():.3f}"
             if not valid_df.empty else "- valid_estimate_mean_deg: nan"
@@ -309,16 +357,16 @@ def main() -> None:
             f"- valid_estimate_std_deg: {valid_df['yaw_mount_residual_estimate_deg'].std():.3f}"
             if not valid_df.empty else "- valid_estimate_std_deg: nan"
         ),
-        f"- full_csv: {full_csv_path}",
-        f"- gnss_csv: {gnss_csv_path}",
-        f"- estimate_plot: {estimate_plot_path}",
-        f"- innovation_plot: {innovation_plot_path}",
-        f"- speed_plot: {speed_plot_path}",
-        f"- gating_plot: {gating_plot_path}",
+        f"- full_csv: {output_paths['full_csv']}",
+        f"- gnss_csv: {output_paths['gnss_csv']}",
+        f"- estimate_plot: {output_paths['estimate_plot']}",
+        f"- innovation_plot: {output_paths['innovation_plot']}",
+        f"- speed_plot: {output_paths['speed_plot']}",
+        f"- gating_plot: {output_paths['gating_plot']}",
         f"- total_elapsed_s: {time.perf_counter() - total_start:.1f}",
     ]
     summary_text = "\n".join(summary_lines) + "\n"
-    summary_path.write_text(summary_text, encoding="utf-8")
+    output_paths["summary"].write_text(summary_text, encoding="utf-8")
     print(summary_text, flush=True)
 
 

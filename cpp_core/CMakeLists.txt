@@ -1,5 +1,6 @@
 add_library(
     ins_fusion_core
+    src/gnss_recovery_policy.cpp
     src/log_readers.cpp
     src/local_frame.cpp
     src/replay_dataset.cpp
