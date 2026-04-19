@@ -714,6 +714,18 @@ struct VehicleEskf3DConfig {
     // 目的是避免安装关系暂时不准、或者静止误检时，错误 tilt 量测直接把姿态拉坏。
     double static_tilt_nis_gate{16.0};
 
+    // 静止 tilt 伪量测的最小更新间隔，默认 0 s。
+    //
+    // 大白话：
+    // - 静止时 IMU 往往会连续很多帧都看见几乎同一根重力向量
+    // - 如果每一帧都拿来做一次 static tilt 更新，就容易把“相关性很强的同类信息”
+    //   当成很多次独立观测来重复加权
+    // - 这个间隔就是一个很轻量的工程节流阀，让 static tilt 更像“慢更新”
+    //
+    // 这里默认仍保留 0 s，保证旧行为不变；
+    // 稳定实验主线里可以通过配置把它抬高，例如 0.2 s / 0.5 s。
+    double static_tilt_min_update_interval_s{0.0};
+
     // 是否在静止窗口里保留旧版“硬重置 tilt 到重力方向”的逻辑，默认 false。
     // 默认关闭的原因是：
     // 1. 硬重置不经过协方差和门控
@@ -1544,6 +1556,7 @@ private:
     std::int64_t last_effective_gnss_timestamp_ms_{0};
     std::int64_t last_wheel_update_timestamp_ms_{0};
     std::int64_t last_nhc_attempt_timestamp_ms_{0};
+    std::int64_t last_static_tilt_update_timestamp_ms_{0};
     std::int64_t last_body_motion_timestamp_ms_{0};
     double last_body_lateral_accel_mps2_{0.0};
     double last_gnss_velocity_consistency_nis_{0.0};

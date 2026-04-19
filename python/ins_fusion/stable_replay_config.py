@@ -39,7 +39,8 @@ def build_stable_replay_config(
     - 3D nominal propagation
     - GNSS course 只做 yaw-only 伪航向更新
     - NHC 开启，但带 outage-aware / GNSS 在线放松策略
-    - 不开启 tilt leveling / static tilt 这类仍在单独收敛的附加项
+    - tilt leveling 默认仍关闭
+    - static tilt 默认仍关闭；如果实验性打开，则默认走带最小更新间隔的更稳工作点
     """
 
     config = cpp.ReplayRunnerConfig()
@@ -479,6 +480,13 @@ def build_stable_replay_config(
         "INS_FUSION_STATIC_TILT_NIS_GATE",
         filter_config.static_tilt_nis_gate,
     )
+    static_tilt_min_update_interval_default_s = (
+        0.5 if filter_config.enable_static_tilt_update else 0.0
+    )
+    filter_config.static_tilt_min_update_interval_s = env_float(
+        "INS_FUSION_STATIC_TILT_MIN_UPDATE_INTERVAL_S",
+        static_tilt_min_update_interval_default_s,
+    )
     filter_config.enable_static_tilt_hard_reset = env_flag(
         "INS_FUSION_ENABLE_STATIC_TILT_HARD_RESET",
         filter_config.enable_static_tilt_hard_reset,
@@ -555,6 +563,7 @@ def describe_replay_config(config: cpp.ReplayRunnerConfig) -> str:
         f"nhc={config.enable_nhc}, "
         f"tilt={config.filter.enable_tilt_leveling}, "
         f"static_tilt={config.filter.enable_static_tilt_update}, "
+        f"static_tilt_min_interval_s={config.filter.static_tilt_min_update_interval_s:.2f}, "
         f"static_bias_blend={config.filter.enable_static_gyro_bias_blend}, "
         f"yaw_only_course={config.filter.enable_gnss_course_yaw_only_update}, "
         f"yaw_mount_state={config.filter.enable_yaw_mount_residual_state}, "

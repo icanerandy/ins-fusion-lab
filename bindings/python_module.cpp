@@ -782,6 +782,10 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("enable_static_tilt_update", &VehicleEskf3DConfig::enable_static_tilt_update)
         .def_readwrite("static_tilt_std_rad", &VehicleEskf3DConfig::static_tilt_std_rad)
         .def_readwrite(
+            "static_tilt_min_update_interval_s",
+            &VehicleEskf3DConfig::static_tilt_min_update_interval_s
+        )
+        .def_readwrite(
             "enable_static_tilt_hard_reset",
             &VehicleEskf3DConfig::enable_static_tilt_hard_reset
         )

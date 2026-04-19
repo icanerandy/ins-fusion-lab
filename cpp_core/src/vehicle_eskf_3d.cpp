@@ -749,6 +749,7 @@ void VehicleEskf3D::Reset() {
     last_effective_gnss_timestamp_ms_ = 0;
     last_wheel_update_timestamp_ms_ = 0;
     last_nhc_attempt_timestamp_ms_ = 0;
+    last_static_tilt_update_timestamp_ms_ = 0;
     gnss_course_yaw_reference_feedback_active_ = false;
     gnss_course_yaw_reference_feedback_rad_ = 0.0;
     ResetGnssHealthyCourseReferenceState();
@@ -828,6 +829,7 @@ void VehicleEskf3D::Initialize(const core::NominalState3D& initial_state) {
     last_effective_gnss_timestamp_ms_ = state_.timestamp_ms;
     last_wheel_update_timestamp_ms_ = 0;
     last_nhc_attempt_timestamp_ms_ = 0;
+    last_static_tilt_update_timestamp_ms_ = 0;
     gnss_course_yaw_reference_feedback_active_ = false;
     gnss_course_yaw_reference_feedback_rad_ = 0.0;
     ResetGnssHealthyCourseReferenceState();
@@ -2784,9 +2786,28 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
     ErrorVector dx_tilt = ErrorVector::Zero();
     double nis_tilt = 0.0;
     bool tilt_accepted = false;
+    bool static_tilt_skipped_due_to_interval = false;
 
     if (config_.enable_full_3d_nominal_attitude &&
         config_.enable_static_tilt_update) {
+        const double min_static_tilt_update_interval_s = std::max(
+            0.0,
+            config_.static_tilt_min_update_interval_s
+        );
+        if (min_static_tilt_update_interval_s > 0.0 &&
+            last_static_tilt_update_timestamp_ms_ > 0) {
+            const double since_last_static_tilt_update_s = static_cast<double>(
+                imu_sample.timestamp_ms - last_static_tilt_update_timestamp_ms_
+            ) * 1e-3;
+            if (since_last_static_tilt_update_s < min_static_tilt_update_interval_s) {
+                static_tilt_skipped_due_to_interval = true;
+            }
+        }
+    }
+
+    if (config_.enable_full_3d_nominal_attitude &&
+        config_.enable_static_tilt_update &&
+        !static_tilt_skipped_due_to_interval) {
         // 静止重力量测：
         //   z = accel_measured_body
         //   h(x) = -C_bn(q) * g_n + b_a
@@ -2878,6 +2899,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
         );
         if (tilt_accepted) {
             covariance_ = covariance_for_static_tilt_update;
+            last_static_tilt_update_timestamp_ms_ = imu_sample.timestamp_ms;
         }
     }
 
@@ -2954,7 +2976,14 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
 
     result.state = state_;
     result.flags.static_zero_applied = true;
-    result.note = "apply ZUPT/ZARU/static-tilt Kalman updates";
+    if (tilt_accepted) {
+        result.note = "apply ZUPT/ZARU/static-tilt Kalman updates";
+    } else if (static_tilt_skipped_due_to_interval) {
+        result.note =
+            "apply ZUPT/ZARU Kalman updates | skip static tilt update: waiting for min update interval";
+    } else {
+        result.note = "apply ZUPT/ZARU Kalman updates";
+    }
     FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
     return result;
 }

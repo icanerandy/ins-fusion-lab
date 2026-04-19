@@ -176,6 +176,75 @@ void TestStaticTiltUpdateReducesTiltError() {
     );
 }
 
+void TestStaticTiltUpdateHonorsMinUpdateInterval() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_static_tilt_update = true;
+    config.enable_static_tilt_hard_reset = false;
+    config.enable_tilt_leveling = false;
+    config.static_tilt_std_rad = 2.5 * kPi / 180.0;
+    config.static_tilt_min_update_interval_s = 2.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.q_nb = QuaternionFromRollPitchYaw(
+        8.0 * kPi / 180.0,
+        -5.0 * kPi / 180.0,
+        10.0 * kPi / 180.0
+    );
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -config.gravity_mps2};
+
+    WheelSpeedSample wheel{};
+    wheel.valid = true;
+    wheel.speed_mps = 0.0;
+
+    imu.timestamp_ms = 1000;
+    wheel.timestamp_ms = 1000;
+    const auto first_result = filter.UpdateStaticConstraint(imu, wheel);
+    Require(first_result.debug.static_tilt.attempted, "first static tilt update should be attempted");
+    Require(first_result.debug.static_tilt.accepted, "first static tilt update should be accepted");
+
+    imu.timestamp_ms = 1500;
+    wheel.timestamp_ms = 1500;
+    const auto second_result = filter.UpdateStaticConstraint(imu, wheel);
+    Require(
+        !second_result.debug.static_tilt.attempted,
+        "second static tilt update should be skipped inside min update interval"
+    );
+    Require(
+        second_result.note.find("skip static tilt update: waiting for min update interval") !=
+            std::string::npos,
+        "second static update should explain that static tilt was throttled"
+    );
+
+    imu.timestamp_ms = 3500;
+    wheel.timestamp_ms = 3500;
+    const auto third_result = filter.UpdateStaticConstraint(imu, wheel);
+    Require(
+        third_result.debug.static_tilt.attempted,
+        "static tilt update should resume after min update interval elapses"
+    );
+    Require(
+        third_result.debug.static_tilt.accepted,
+        "static tilt update should still be accepted after throttling window"
+    );
+}
+
 void TestStaticTiltHardResetPreservesYaw() {
     using ins_fusion::core::ImuSample;
     using ins_fusion::core::NominalState3D;
@@ -4434,6 +4503,7 @@ void TestShortOutageReferenceAverageBackProjectsFutureGnss() {
 int main() {
     try {
         TestStaticTiltUpdateReducesTiltError();
+        TestStaticTiltUpdateHonorsMinUpdateInterval();
         TestStaticTiltHardResetPreservesYaw();
         TestStaticGravityUpdateUsesAccelBiasToReduceFalseTilt();
         TestTiltLevelingKalmanUpdateReducesLowDynamicTiltError();
