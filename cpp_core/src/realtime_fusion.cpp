@@ -108,6 +108,10 @@ core::ReplayStepResult MergeResults(
         merged.debug.current_forward_speed_mps = second.debug.current_forward_speed_mps;
         merged.debug.current_lateral_speed_mps = second.debug.current_lateral_speed_mps;
         merged.debug.current_vertical_speed_mps = second.debug.current_vertical_speed_mps;
+        merged.debug.current_vehicle_reference_position_ned_m =
+            second.debug.current_vehicle_reference_position_ned_m;
+        merged.debug.current_vehicle_reference_velocity_ned_mps =
+            second.debug.current_vehicle_reference_velocity_ned_mps;
     }
 
     MergeStaticDetectionDebug(&merged.debug.static_detection, second.debug.static_detection);
@@ -331,6 +335,52 @@ core::FusionOutput RealtimeFusion::ProcessGnss(const core::LocalGnssMeasurement&
                   0.0
               ))
             : 0.0;
+    last_output_.mode.lever_arm_x_state_m = filter_.state().lever_arm_x_m;
+    last_output_.mode.lever_arm_y_state_m = filter_.state().lever_arm_y_m;
+    last_output_.mode.lever_arm_x_state_std_m =
+        config_.filter.enable_vehicle_reference_lever_arm_xy_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kLeverArmX,
+                      nav::VehicleEskf3D::kLeverArmX
+                  ),
+                  0.0
+              ))
+            : 0.0;
+    last_output_.mode.lever_arm_y_state_std_m =
+        config_.filter.enable_vehicle_reference_lever_arm_xy_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kLeverArmY,
+                      nav::VehicleEskf3D::kLeverArmY
+                  ),
+                  0.0
+              ))
+            : 0.0;
+    last_output_.mode.device_to_gnss_antenna_x_state_m =
+        filter_.state().device_to_gnss_antenna_x_m;
+    last_output_.mode.device_to_gnss_antenna_y_state_m =
+        filter_.state().device_to_gnss_antenna_y_m;
+    last_output_.mode.device_to_gnss_antenna_x_state_std_m =
+        config_.filter.enable_device_to_gnss_antenna_xy_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kDeviceToGnssAntennaX,
+                      nav::VehicleEskf3D::kDeviceToGnssAntennaX
+                  ),
+                  0.0
+              ))
+            : 0.0;
+    last_output_.mode.device_to_gnss_antenna_y_state_std_m =
+        config_.filter.enable_device_to_gnss_antenna_xy_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kDeviceToGnssAntennaY,
+                      nav::VehicleEskf3D::kDeviceToGnssAntennaY
+                  ),
+                  0.0
+              ))
+            : 0.0;
     return last_output_;
 }
 
@@ -441,6 +491,10 @@ core::FusionOutput RealtimeFusion::BuildOutput(
     output.solution.timestamp_ms = state.timestamp_ms;
     output.solution.position_ned_m = state.position_ned_m;
     output.solution.velocity_ned_mps = state.velocity_ned_mps;
+    output.solution.vehicle_reference_position_ned_m =
+        filter_.current_vehicle_reference_position_ned_m();
+    output.solution.vehicle_reference_velocity_ned_mps =
+        filter_.current_vehicle_reference_velocity_ned_mps();
     output.solution.q_nb = state.q_nb;
     const auto [roll_rad, pitch_rad] = RollPitchFromQuaternion(state.q_nb);
     output.solution.roll_rad = roll_rad;
@@ -474,6 +528,50 @@ core::FusionOutput RealtimeFusion::BuildOutput(
                   filter_.covariance()(
                       nav::VehicleEskf3D::kYawMountResidual,
                       nav::VehicleEskf3D::kYawMountResidual
+                  ),
+                  0.0
+              ))
+            : 0.0;
+    output.mode.lever_arm_x_state_m = state.lever_arm_x_m;
+    output.mode.lever_arm_y_state_m = state.lever_arm_y_m;
+    output.mode.lever_arm_x_state_std_m =
+        config_.filter.enable_vehicle_reference_lever_arm_xy_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kLeverArmX,
+                      nav::VehicleEskf3D::kLeverArmX
+                  ),
+                  0.0
+              ))
+            : 0.0;
+    output.mode.lever_arm_y_state_std_m =
+        config_.filter.enable_vehicle_reference_lever_arm_xy_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kLeverArmY,
+                      nav::VehicleEskf3D::kLeverArmY
+                  ),
+                  0.0
+              ))
+            : 0.0;
+    output.mode.device_to_gnss_antenna_x_state_m = state.device_to_gnss_antenna_x_m;
+    output.mode.device_to_gnss_antenna_y_state_m = state.device_to_gnss_antenna_y_m;
+    output.mode.device_to_gnss_antenna_x_state_std_m =
+        config_.filter.enable_device_to_gnss_antenna_xy_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kDeviceToGnssAntennaX,
+                      nav::VehicleEskf3D::kDeviceToGnssAntennaX
+                  ),
+                  0.0
+              ))
+            : 0.0;
+    output.mode.device_to_gnss_antenna_y_state_std_m =
+        config_.filter.enable_device_to_gnss_antenna_xy_state
+            ? std::sqrt(std::max(
+                  filter_.covariance()(
+                      nav::VehicleEskf3D::kDeviceToGnssAntennaY,
+                      nav::VehicleEskf3D::kDeviceToGnssAntennaY
                   ),
                   0.0
               ))

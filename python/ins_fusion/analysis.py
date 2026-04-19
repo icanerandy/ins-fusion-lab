@@ -21,6 +21,30 @@ import ins_fusion_cpp as cpp
 
 _MATPLOTLIB_CJK_FONT_NAME: str | None = None
 
+_ERROR_STATE_COMPONENTS: tuple[tuple[str, int], ...] = (
+    ("pos_n", 0),
+    ("pos_e", 1),
+    ("pos_d", 2),
+    ("vel_n", 3),
+    ("vel_e", 4),
+    ("vel_d", 5),
+    ("theta_x", 6),
+    ("theta_y", 7),
+    ("theta_z", 8),
+    ("bias_gx", 9),
+    ("bias_gy", 10),
+    ("bias_gz", 11),
+    ("bias_ax", 12),
+    ("bias_ay", 13),
+    ("bias_az", 14),
+    ("odo_scale", 15),
+    ("yaw_mount", 16),
+    ("lever_x", 17),
+    ("lever_y", 18),
+    ("antenna_x", 19),
+    ("antenna_y", 20),
+)
+
 
 @dataclass
 class TopNisEvent:
@@ -668,6 +692,24 @@ def _vector3_norm(vector: Any) -> float:
     return math.sqrt(vector.x * vector.x + vector.y * vector.y + vector.z * vector.z)
 
 
+def _array_value(values: Any, index: int) -> float:
+    try:
+        return float(values[index])
+    except (IndexError, TypeError, ValueError):
+        return 0.0
+
+
+def _flatten_measurement_dx(prefix: str, values: Any) -> dict[str, float]:
+    row: dict[str, float] = {}
+    squared_norm = 0.0
+    for name, index in _ERROR_STATE_COMPONENTS:
+        component = _array_value(values, index)
+        row[f"{prefix}_{name}"] = component
+        squared_norm += component * component
+    row[f"{prefix}_norm"] = math.sqrt(squared_norm)
+    return row
+
+
 def _step_to_row(
     step: Any,
     *,
@@ -710,9 +752,19 @@ def _step_to_row(
         "odo_scale": step.state.odo_scale,
         "yaw_mount_state_rad": step.state.yaw_mount_residual_rad,
         "yaw_mount_state_deg": math.degrees(step.state.yaw_mount_residual_rad),
+        "lever_arm_x_state_m": step.state.lever_arm_x_m,
+        "lever_arm_y_state_m": step.state.lever_arm_y_m,
+        "device_to_gnss_antenna_x_state_m": step.state.device_to_gnss_antenna_x_m,
+        "device_to_gnss_antenna_y_state_m": step.state.device_to_gnss_antenna_y_m,
         "forward_speed_mps": step.debug.current_forward_speed_mps,
         "lateral_speed_mps": step.debug.current_lateral_speed_mps,
         "vertical_speed_mps": step.debug.current_vertical_speed_mps,
+        "p_ref_n": step.debug.current_vehicle_reference_position_ned_m.x,
+        "p_ref_e": step.debug.current_vehicle_reference_position_ned_m.y,
+        "p_ref_d": step.debug.current_vehicle_reference_position_ned_m.z,
+        "v_ref_n": step.debug.current_vehicle_reference_velocity_ned_mps.x,
+        "v_ref_e": step.debug.current_vehicle_reference_velocity_ned_mps.y,
+        "v_ref_d": step.debug.current_vehicle_reference_velocity_ned_mps.z,
         "imu_body_gyro_x_radps": step.debug.imu_body_gyro_radps.x,
         "imu_body_gyro_y_radps": step.debug.imu_body_gyro_radps.y,
         "imu_body_gyro_z_radps": step.debug.imu_body_gyro_radps.z,
@@ -849,6 +901,13 @@ def _step_to_row(
         "static_tilt_nis": step.debug.static_tilt.nis,
         "static_tilt_gate": step.debug.static_tilt.gate,
     }
+
+    row.update(
+        _flatten_measurement_dx("gnss_pos_dx", step.debug.gnss_position.correction_dx)
+    )
+    row.update(
+        _flatten_measurement_dx("gnss_vel_dx", step.debug.gnss_velocity.correction_dx)
+    )
 
     for cov_index, value in enumerate(step.debug.covariance_diag):
         row[f"cov_diag_{cov_index}"] = value

@@ -135,6 +135,10 @@ def clone_state(source: cpp.NominalState3D) -> cpp.NominalState3D:
     target.accel_bias_mps2 = clone_vector3(source.accel_bias_mps2)
     target.odo_scale = source.odo_scale
     target.yaw_mount_residual_rad = source.yaw_mount_residual_rad
+    target.lever_arm_x_m = source.lever_arm_x_m
+    target.lever_arm_y_m = source.lever_arm_y_m
+    target.device_to_gnss_antenna_x_m = source.device_to_gnss_antenna_x_m
+    target.device_to_gnss_antenna_y_m = source.device_to_gnss_antenna_y_m
     target.initialized = source.initialized
     return target
 

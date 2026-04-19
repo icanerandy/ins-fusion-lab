@@ -266,6 +266,22 @@ def build_stable_replay_config(
         "INS_FUSION_ENABLE_LEVER_ARM_COMPENSATION",
         filter_config.enable_vehicle_reference_lever_arm_compensation,
     )
+    filter_config.enable_gnss_position_vehicle_reference_measurement = env_flag(
+        "INS_FUSION_ENABLE_GNSS_POSITION_VEHICLE_REFERENCE_POINT",
+        filter_config.enable_gnss_position_vehicle_reference_measurement,
+    )
+    filter_config.enable_gnss_position_external_antenna_measurement = env_flag(
+        "INS_FUSION_ENABLE_GNSS_POSITION_EXTERNAL_ANTENNA_POINT",
+        filter_config.enable_gnss_position_external_antenna_measurement,
+    )
+    filter_config.enable_gnss_velocity_vehicle_reference_measurement = env_flag(
+        "INS_FUSION_ENABLE_GNSS_VELOCITY_VEHICLE_REFERENCE_POINT",
+        filter_config.enable_gnss_velocity_vehicle_reference_measurement,
+    )
+    filter_config.enable_gnss_velocity_external_antenna_measurement = env_flag(
+        "INS_FUSION_ENABLE_GNSS_VELOCITY_EXTERNAL_ANTENNA_POINT",
+        filter_config.enable_gnss_velocity_external_antenna_measurement,
+    )
     filter_config.vehicle_ref_to_imu_x_m = env_float(
         "INS_FUSION_VEHICLE_REF_TO_IMU_X_M",
         filter_config.vehicle_ref_to_imu_x_m,
@@ -277,6 +293,116 @@ def build_stable_replay_config(
     filter_config.vehicle_ref_to_imu_z_m = env_float(
         "INS_FUSION_VEHICLE_REF_TO_IMU_Z_M",
         filter_config.vehicle_ref_to_imu_z_m,
+    )
+    filter_config.device_to_gnss_antenna_x_m = env_float(
+        "INS_FUSION_DEVICE_TO_GNSS_ANTENNA_X_M",
+        filter_config.device_to_gnss_antenna_x_m,
+    )
+    filter_config.device_to_gnss_antenna_y_m = env_float(
+        "INS_FUSION_DEVICE_TO_GNSS_ANTENNA_Y_M",
+        filter_config.device_to_gnss_antenna_y_m,
+    )
+    filter_config.device_to_gnss_antenna_z_m = env_float(
+        "INS_FUSION_DEVICE_TO_GNSS_ANTENNA_Z_M",
+        filter_config.device_to_gnss_antenna_z_m,
+    )
+    filter_config.enable_device_to_gnss_antenna_xy_state = env_flag(
+        "INS_FUSION_ENABLE_DEVICE_TO_GNSS_ANTENNA_XY_STATE",
+        filter_config.enable_device_to_gnss_antenna_xy_state,
+    )
+    filter_config.enable_gnss_position_external_antenna_xy_state_update = env_flag(
+        "INS_FUSION_ENABLE_GNSS_POSITION_EXTERNAL_ANTENNA_XY_STATE_UPDATE",
+        filter_config.enable_gnss_position_external_antenna_xy_state_update,
+    )
+    filter_config.initial_device_to_gnss_antenna_xy_std_m = env_float(
+        "INS_FUSION_INITIAL_DEVICE_TO_GNSS_ANTENNA_XY_STD_M",
+        filter_config.initial_device_to_gnss_antenna_xy_std_m,
+    )
+    filter_config.process_device_to_gnss_antenna_xy_std_m = env_float(
+        "INS_FUSION_PROCESS_DEVICE_TO_GNSS_ANTENNA_XY_STD_M",
+        filter_config.process_device_to_gnss_antenna_xy_std_m,
+    )
+    filter_config.max_abs_device_to_gnss_antenna_xy_m = env_float(
+        "INS_FUSION_MAX_ABS_DEVICE_TO_GNSS_ANTENNA_XY_M",
+        filter_config.max_abs_device_to_gnss_antenna_xy_m,
+    )
+    filter_config.device_to_gnss_antenna_xy_state_min_observable_yaw_rate_radps = env_float(
+        "INS_FUSION_DEVICE_TO_GNSS_ANTENNA_XY_STATE_MIN_OBSERVABLE_YAW_RATE_RADPS",
+        filter_config.device_to_gnss_antenna_xy_state_min_observable_yaw_rate_radps,
+    )
+    filter_config.preserve_device_to_gnss_antenna_xy_state_on_gnss_reacquire_reset = env_flag(
+        "INS_FUSION_PRESERVE_DEVICE_TO_GNSS_ANTENNA_XY_STATE_ON_REACQ_RESET",
+        filter_config.preserve_device_to_gnss_antenna_xy_state_on_gnss_reacquire_reset,
+    )
+    filter_config.gnss_position_external_antenna_xy_state_min_consecutive_fixes = int(
+        env_float(
+            "INS_FUSION_GNSS_POSITION_EXTERNAL_ANTENNA_XY_STATE_MIN_CONSECUTIVE_FIXES",
+            float(filter_config.gnss_position_external_antenna_xy_state_min_consecutive_fixes),
+        )
+    )
+    filter_config.gnss_position_external_antenna_xy_state_max_hdop = env_float(
+        "INS_FUSION_GNSS_POSITION_EXTERNAL_ANTENNA_XY_STATE_MAX_HDOP",
+        filter_config.gnss_position_external_antenna_xy_state_max_hdop,
+    )
+    filter_config.gnss_position_external_antenna_xy_state_min_satellites = int(
+        env_float(
+            "INS_FUSION_GNSS_POSITION_EXTERNAL_ANTENNA_XY_STATE_MIN_SATELLITES",
+            float(filter_config.gnss_position_external_antenna_xy_state_min_satellites),
+        )
+    )
+    filter_config.gnss_position_external_antenna_xy_state_min_speed_mps = env_float(
+        "INS_FUSION_GNSS_POSITION_EXTERNAL_ANTENNA_XY_STATE_MIN_SPEED_MPS",
+        filter_config.gnss_position_external_antenna_xy_state_min_speed_mps,
+    )
+    filter_config.gnss_position_external_antenna_xy_state_max_velocity_nis_preview = env_float(
+        "INS_FUSION_GNSS_POSITION_EXTERNAL_ANTENNA_XY_STATE_MAX_VELOCITY_NIS_PREVIEW",
+        filter_config.gnss_position_external_antenna_xy_state_max_velocity_nis_preview,
+    )
+    filter_config.gnss_position_external_antenna_xy_state_max_course_nis_preview = env_float(
+        "INS_FUSION_GNSS_POSITION_EXTERNAL_ANTENNA_XY_STATE_MAX_COURSE_NIS_PREVIEW",
+        filter_config.gnss_position_external_antenna_xy_state_max_course_nis_preview,
+    )
+    filter_config.enable_vehicle_reference_lever_arm_xy_state = env_flag(
+        "INS_FUSION_ENABLE_LEVER_ARM_XY_STATE",
+        filter_config.enable_vehicle_reference_lever_arm_xy_state,
+    )
+    filter_config.initial_lever_arm_xy_std_m = env_float(
+        "INS_FUSION_INITIAL_LEVER_ARM_XY_STD_M",
+        filter_config.initial_lever_arm_xy_std_m,
+    )
+    filter_config.process_lever_arm_xy_std_m = env_float(
+        "INS_FUSION_PROCESS_LEVER_ARM_XY_STD_M",
+        filter_config.process_lever_arm_xy_std_m,
+    )
+    filter_config.max_abs_lever_arm_xy_m = env_float(
+        "INS_FUSION_MAX_ABS_LEVER_ARM_XY_M",
+        filter_config.max_abs_lever_arm_xy_m,
+    )
+    filter_config.vehicle_reference_lever_arm_xy_state_min_observable_yaw_rate_radps = env_float(
+        "INS_FUSION_LEVER_ARM_XY_STATE_MIN_OBSERVABLE_YAW_RATE_RADPS",
+        filter_config.vehicle_reference_lever_arm_xy_state_min_observable_yaw_rate_radps,
+    )
+    filter_config.preserve_vehicle_reference_lever_arm_xy_state_on_gnss_reacquire_reset = env_flag(
+        "INS_FUSION_PRESERVE_LEVER_ARM_XY_STATE_ON_REACQ_RESET",
+        filter_config.preserve_vehicle_reference_lever_arm_xy_state_on_gnss_reacquire_reset,
+    )
+    filter_config.enable_vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_gate = (
+        env_flag(
+            "INS_FUSION_ENABLE_LEVER_ARM_XY_GNSS_VELOCITY_CONSISTENCY_GATE",
+            filter_config.enable_vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_gate,
+        )
+    )
+    filter_config.vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_nis = (
+        env_float(
+            "INS_FUSION_LEVER_ARM_XY_GNSS_VELOCITY_CONSISTENCY_MAX_NIS",
+            filter_config.vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_nis,
+        )
+    )
+    filter_config.vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_age_s = (
+        env_float(
+            "INS_FUSION_LEVER_ARM_XY_GNSS_VELOCITY_CONSISTENCY_MAX_AGE_S",
+            filter_config.vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_age_s,
+        )
     )
 
     filter_config.enable_nhc_outage_aware_gate = env_flag(
@@ -415,6 +541,13 @@ def build_stable_realtime_fusion_config() -> cpp.RealtimeFusionConfig:
 def describe_replay_config(config: cpp.ReplayRunnerConfig) -> str:
     """输出一行适合终端打印的配置摘要。"""
 
+    def gnss_ref_label(*, use_vehicle_ref: bool, use_external_antenna: bool) -> str:
+        if use_external_antenna:
+            return "ant"
+        if use_vehicle_ref:
+            return "veh"
+        return "dev"
+
     return (
         "full3d="
         f"{config.filter.enable_full_3d_nominal_attitude}, "
@@ -425,6 +558,15 @@ def describe_replay_config(config: cpp.ReplayRunnerConfig) -> str:
         f"static_bias_blend={config.filter.enable_static_gyro_bias_blend}, "
         f"yaw_only_course={config.filter.enable_gnss_course_yaw_only_update}, "
         f"yaw_mount_state={config.filter.enable_yaw_mount_residual_state}, "
+        f"lever_arm_xy_state={config.filter.enable_vehicle_reference_lever_arm_xy_state}, "
+        f"antenna_xy_state={config.filter.enable_device_to_gnss_antenna_xy_state}, "
+        "ant_pos_xy_update="
+        f"{config.filter.enable_gnss_position_external_antenna_xy_state_update}, "
+        "gnss_ref="
+        f"({gnss_ref_label(use_vehicle_ref=config.filter.enable_gnss_position_vehicle_reference_measurement, use_external_antenna=config.filter.enable_gnss_position_external_antenna_measurement)}/"
+        f"{gnss_ref_label(use_vehicle_ref=config.filter.enable_gnss_velocity_vehicle_reference_measurement, use_external_antenna=config.filter.enable_gnss_velocity_external_antenna_measurement)}), "
+        "lever_arm_xy_gnss_vel_gate="
+        f"{config.filter.enable_vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_gate}, "
         f"wheel_reject_speed_mps={config.filter.wheel_reject_speed_mps:.2f}, "
         "imu_to_vehicle_deg="
         f"({math.degrees(config.filter.imu_to_vehicle_roll_rad):.2f}, "
@@ -434,6 +576,10 @@ def describe_replay_config(config: cpp.ReplayRunnerConfig) -> str:
         f"({config.filter.vehicle_ref_to_imu_x_m:.2f}, "
         f"{config.filter.vehicle_ref_to_imu_y_m:.2f}, "
         f"{config.filter.vehicle_ref_to_imu_z_m:.2f}), "
+        "antenna_m="
+        f"({config.filter.device_to_gnss_antenna_x_m:.2f}, "
+        f"{config.filter.device_to_gnss_antenna_y_m:.2f}, "
+        f"{config.filter.device_to_gnss_antenna_z_m:.2f}), "
         "nhc_relax_lat_scale="
         f"{config.filter.nhc_lateral_noise_scale_when_gnss_available:.1f}"
     )

@@ -136,6 +136,16 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         )
         .def_readwrite("odo_scale", &NominalState3D::odo_scale)
         .def_readwrite("yaw_mount_residual_rad", &NominalState3D::yaw_mount_residual_rad)
+        .def_readwrite("lever_arm_x_m", &NominalState3D::lever_arm_x_m)
+        .def_readwrite("lever_arm_y_m", &NominalState3D::lever_arm_y_m)
+        .def_readwrite(
+            "device_to_gnss_antenna_x_m",
+            &NominalState3D::device_to_gnss_antenna_x_m
+        )
+        .def_readwrite(
+            "device_to_gnss_antenna_y_m",
+            &NominalState3D::device_to_gnss_antenna_y_m
+        )
         .def_readwrite("initialized", &NominalState3D::initialized);
 
     py::class_<UpdateUsageFlags>(module, "UpdateUsageFlags")
@@ -166,6 +176,7 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("measured", &VectorMeasurementDebug::measured)
         .def_readwrite("predicted", &VectorMeasurementDebug::predicted)
         .def_readwrite("innovation", &VectorMeasurementDebug::innovation)
+        .def_readwrite("correction_dx", &VectorMeasurementDebug::correction_dx)
         .def_readwrite("nis", &VectorMeasurementDebug::nis)
         .def_readwrite("gate", &VectorMeasurementDebug::gate);
 
@@ -236,6 +247,14 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("current_forward_speed_mps", &FilterDebugRecord::current_forward_speed_mps)
         .def_readwrite("current_lateral_speed_mps", &FilterDebugRecord::current_lateral_speed_mps)
         .def_readwrite("current_vertical_speed_mps", &FilterDebugRecord::current_vertical_speed_mps)
+        .def_readwrite(
+            "current_vehicle_reference_position_ned_m",
+            &FilterDebugRecord::current_vehicle_reference_position_ned_m
+        )
+        .def_readwrite(
+            "current_vehicle_reference_velocity_ned_mps",
+            &FilterDebugRecord::current_vehicle_reference_velocity_ned_mps
+        )
         .def_readwrite("imu_body_gyro_radps", &FilterDebugRecord::imu_body_gyro_radps)
         .def_readwrite("imu_body_accel_mps2", &FilterDebugRecord::imu_body_accel_mps2)
         .def_readwrite("static_detection", &FilterDebugRecord::static_detection)
@@ -273,6 +292,14 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite("timestamp_ms", &NavSolution::timestamp_ms)
         .def_readwrite("position_ned_m", &NavSolution::position_ned_m)
         .def_readwrite("velocity_ned_mps", &NavSolution::velocity_ned_mps)
+        .def_readwrite(
+            "vehicle_reference_position_ned_m",
+            &NavSolution::vehicle_reference_position_ned_m
+        )
+        .def_readwrite(
+            "vehicle_reference_velocity_ned_mps",
+            &NavSolution::vehicle_reference_velocity_ned_mps
+        )
         .def_readwrite("q_nb", &NavSolution::q_nb)
         .def_readwrite("roll_rad", &NavSolution::roll_rad)
         .def_readwrite("pitch_rad", &NavSolution::pitch_rad)
@@ -332,6 +359,38 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite(
             "yaw_mount_state_std_rad",
             &FusionModeStatus::yaw_mount_state_std_rad
+        )
+        .def_readwrite(
+            "lever_arm_x_state_m",
+            &FusionModeStatus::lever_arm_x_state_m
+        )
+        .def_readwrite(
+            "lever_arm_y_state_m",
+            &FusionModeStatus::lever_arm_y_state_m
+        )
+        .def_readwrite(
+            "lever_arm_x_state_std_m",
+            &FusionModeStatus::lever_arm_x_state_std_m
+        )
+        .def_readwrite(
+            "lever_arm_y_state_std_m",
+            &FusionModeStatus::lever_arm_y_state_std_m
+        )
+        .def_readwrite(
+            "device_to_gnss_antenna_x_state_m",
+            &FusionModeStatus::device_to_gnss_antenna_x_state_m
+        )
+        .def_readwrite(
+            "device_to_gnss_antenna_y_state_m",
+            &FusionModeStatus::device_to_gnss_antenna_y_state_m
+        )
+        .def_readwrite(
+            "device_to_gnss_antenna_x_state_std_m",
+            &FusionModeStatus::device_to_gnss_antenna_x_state_std_m
+        )
+        .def_readwrite(
+            "device_to_gnss_antenna_y_state_std_m",
+            &FusionModeStatus::device_to_gnss_antenna_y_state_std_m
         );
 
     py::class_<FusionOutput>(module, "FusionOutput")
@@ -448,9 +507,101 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             "enable_vehicle_reference_lever_arm_compensation",
             &VehicleEskf3DConfig::enable_vehicle_reference_lever_arm_compensation
         )
+        .def_readwrite(
+            "enable_gnss_position_vehicle_reference_measurement",
+            &VehicleEskf3DConfig::enable_gnss_position_vehicle_reference_measurement
+        )
+        .def_readwrite(
+            "enable_gnss_position_external_antenna_measurement",
+            &VehicleEskf3DConfig::enable_gnss_position_external_antenna_measurement
+        )
+        .def_readwrite(
+            "enable_gnss_velocity_vehicle_reference_measurement",
+            &VehicleEskf3DConfig::enable_gnss_velocity_vehicle_reference_measurement
+        )
+        .def_readwrite(
+            "enable_gnss_velocity_external_antenna_measurement",
+            &VehicleEskf3DConfig::enable_gnss_velocity_external_antenna_measurement
+        )
+        .def_readwrite(
+            "enable_vehicle_reference_lever_arm_xy_state",
+            &VehicleEskf3DConfig::enable_vehicle_reference_lever_arm_xy_state
+        )
         .def_readwrite("vehicle_ref_to_imu_x_m", &VehicleEskf3DConfig::vehicle_ref_to_imu_x_m)
         .def_readwrite("vehicle_ref_to_imu_y_m", &VehicleEskf3DConfig::vehicle_ref_to_imu_y_m)
         .def_readwrite("vehicle_ref_to_imu_z_m", &VehicleEskf3DConfig::vehicle_ref_to_imu_z_m)
+        .def_readwrite(
+            "device_to_gnss_antenna_x_m",
+            &VehicleEskf3DConfig::device_to_gnss_antenna_x_m
+        )
+        .def_readwrite(
+            "device_to_gnss_antenna_y_m",
+            &VehicleEskf3DConfig::device_to_gnss_antenna_y_m
+        )
+        .def_readwrite(
+            "device_to_gnss_antenna_z_m",
+            &VehicleEskf3DConfig::device_to_gnss_antenna_z_m
+        )
+        .def_readwrite(
+            "enable_device_to_gnss_antenna_xy_state",
+            &VehicleEskf3DConfig::enable_device_to_gnss_antenna_xy_state
+        )
+        .def_readwrite(
+            "enable_gnss_position_external_antenna_xy_state_update",
+            &VehicleEskf3DConfig::enable_gnss_position_external_antenna_xy_state_update
+        )
+        .def_readwrite(
+            "device_to_gnss_antenna_xy_state_min_observable_yaw_rate_radps",
+            &VehicleEskf3DConfig::device_to_gnss_antenna_xy_state_min_observable_yaw_rate_radps
+        )
+        .def_readwrite(
+            "preserve_device_to_gnss_antenna_xy_state_on_gnss_reacquire_reset",
+            &VehicleEskf3DConfig::preserve_device_to_gnss_antenna_xy_state_on_gnss_reacquire_reset
+        )
+        .def_readwrite(
+            "gnss_position_external_antenna_xy_state_min_consecutive_fixes",
+            &VehicleEskf3DConfig::gnss_position_external_antenna_xy_state_min_consecutive_fixes
+        )
+        .def_readwrite(
+            "gnss_position_external_antenna_xy_state_max_hdop",
+            &VehicleEskf3DConfig::gnss_position_external_antenna_xy_state_max_hdop
+        )
+        .def_readwrite(
+            "gnss_position_external_antenna_xy_state_min_satellites",
+            &VehicleEskf3DConfig::gnss_position_external_antenna_xy_state_min_satellites
+        )
+        .def_readwrite(
+            "gnss_position_external_antenna_xy_state_min_speed_mps",
+            &VehicleEskf3DConfig::gnss_position_external_antenna_xy_state_min_speed_mps
+        )
+        .def_readwrite(
+            "gnss_position_external_antenna_xy_state_max_velocity_nis_preview",
+            &VehicleEskf3DConfig::gnss_position_external_antenna_xy_state_max_velocity_nis_preview
+        )
+        .def_readwrite(
+            "gnss_position_external_antenna_xy_state_max_course_nis_preview",
+            &VehicleEskf3DConfig::gnss_position_external_antenna_xy_state_max_course_nis_preview
+        )
+        .def_readwrite(
+            "vehicle_reference_lever_arm_xy_state_min_observable_yaw_rate_radps",
+            &VehicleEskf3DConfig::vehicle_reference_lever_arm_xy_state_min_observable_yaw_rate_radps
+        )
+        .def_readwrite(
+            "preserve_vehicle_reference_lever_arm_xy_state_on_gnss_reacquire_reset",
+            &VehicleEskf3DConfig::preserve_vehicle_reference_lever_arm_xy_state_on_gnss_reacquire_reset
+        )
+        .def_readwrite(
+            "enable_vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_gate",
+            &VehicleEskf3DConfig::enable_vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_gate
+        )
+        .def_readwrite(
+            "vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_nis",
+            &VehicleEskf3DConfig::vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_nis
+        )
+        .def_readwrite(
+            "vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_age_s",
+            &VehicleEskf3DConfig::vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_age_s
+        )
         .def_readwrite(
             "enable_full_3d_nominal_attitude",
             &VehicleEskf3DConfig::enable_full_3d_nominal_attitude
@@ -520,6 +671,14 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             "initial_yaw_mount_residual_std_rad",
             &VehicleEskf3DConfig::initial_yaw_mount_residual_std_rad
         )
+        .def_readwrite(
+            "initial_lever_arm_xy_std_m",
+            &VehicleEskf3DConfig::initial_lever_arm_xy_std_m
+        )
+        .def_readwrite(
+            "initial_device_to_gnss_antenna_xy_std_m",
+            &VehicleEskf3DConfig::initial_device_to_gnss_antenna_xy_std_m
+        )
         .def_readwrite("process_position_std_m", &VehicleEskf3DConfig::process_position_std_m)
         .def_readwrite("process_velocity_std_mps", &VehicleEskf3DConfig::process_velocity_std_mps)
         .def_readwrite("process_attitude_std_rad", &VehicleEskf3DConfig::process_attitude_std_rad)
@@ -529,6 +688,14 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         .def_readwrite(
             "process_yaw_mount_residual_std_rad",
             &VehicleEskf3DConfig::process_yaw_mount_residual_std_rad
+        )
+        .def_readwrite(
+            "process_lever_arm_xy_std_m",
+            &VehicleEskf3DConfig::process_lever_arm_xy_std_m
+        )
+        .def_readwrite(
+            "process_device_to_gnss_antenna_xy_std_m",
+            &VehicleEskf3DConfig::process_device_to_gnss_antenna_xy_std_m
         )
         .def_readwrite("gnss_position_std_m", &VehicleEskf3DConfig::gnss_position_std_m)
         .def_readwrite("gnss_velocity_std_mps", &VehicleEskf3DConfig::gnss_velocity_std_mps)
@@ -821,7 +988,12 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             &VehicleEskf3DConfig::gnss_course_reject_inflate_min_yaw_std_rad
         )
         .def_readwrite("min_odo_scale", &VehicleEskf3DConfig::min_odo_scale)
-        .def_readwrite("max_odo_scale", &VehicleEskf3DConfig::max_odo_scale);
+        .def_readwrite("max_odo_scale", &VehicleEskf3DConfig::max_odo_scale)
+        .def_readwrite("max_abs_lever_arm_xy_m", &VehicleEskf3DConfig::max_abs_lever_arm_xy_m)
+        .def_readwrite(
+            "max_abs_device_to_gnss_antenna_xy_m",
+            &VehicleEskf3DConfig::max_abs_device_to_gnss_antenna_xy_m
+        );
 
     py::class_<VehicleEskf3D>(module, "VehicleEskf3D")
         .def(py::init<VehicleEskf3DConfig>(), py::arg("config") = VehicleEskf3DConfig{})
@@ -840,6 +1012,14 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
         )
         .def_property_readonly("initialized", &VehicleEskf3D::initialized)
         .def_property_readonly("current_forward_speed_mps", &VehicleEskf3D::current_forward_speed_mps)
+        .def_property_readonly(
+            "current_vehicle_reference_position_ned_m",
+            &VehicleEskf3D::current_vehicle_reference_position_ned_m
+        )
+        .def_property_readonly(
+            "current_vehicle_reference_velocity_ned_mps",
+            &VehicleEskf3D::current_vehicle_reference_velocity_ned_mps
+        )
         .def(
             "covariance_diag",
             [](const VehicleEskf3D& self) {

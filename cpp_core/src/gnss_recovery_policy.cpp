@@ -121,9 +121,10 @@ GnssRecoveryConfidenceDecision EvaluateGnssRecoveryConfidenceDecision(
         config.enable_gnss_recovery_confidence_release &&
         config.enable_gnss_recovery_soft_start &&
         inputs.recovery_fix_index_after_warmup == 1 &&
-        inputs.gnss_has_velocity &&
-        inputs.gnss_hdop <= config.gnss_recovery_confidence_max_hdop &&
-        inputs.gnss_satellites_used >= config.gnss_recovery_confidence_min_satellites;
+        inputs.preview.gnss_has_velocity &&
+        inputs.preview.gnss_hdop <= config.gnss_recovery_confidence_max_hdop &&
+        inputs.preview.gnss_satellites_used >=
+            config.gnss_recovery_confidence_min_satellites;
 
     if (!confidence_chain_active) {
         return decision;
@@ -132,18 +133,19 @@ GnssRecoveryConfidenceDecision EvaluateGnssRecoveryConfidenceDecision(
     if (inputs.position_nis <= config.gnss_recovery_confidence_position_nis_threshold) {
         ++decision.recovery_confidence_score;
     }
-    if (inputs.velocity_preview_available &&
-        inputs.velocity_nis_preview <=
+    if (inputs.preview.velocity_preview_available &&
+        inputs.preview.velocity_nis_preview <=
             config.gnss_recovery_confidence_velocity_nis_threshold) {
         ++decision.recovery_confidence_score;
     }
-    if (inputs.course_preview_available &&
-        inputs.course_nis_preview <=
+    if (inputs.preview.course_preview_available &&
+        inputs.preview.course_nis_preview <=
             config.gnss_recovery_confidence_course_nis_threshold) {
         ++decision.recovery_confidence_score;
     }
-    if (inputs.gnss_hdop <= config.gnss_recovery_confidence_max_hdop &&
-        inputs.gnss_satellites_used >= config.gnss_recovery_confidence_min_satellites) {
+    if (inputs.preview.gnss_hdop <= config.gnss_recovery_confidence_max_hdop &&
+        inputs.preview.gnss_satellites_used >=
+            config.gnss_recovery_confidence_min_satellites) {
         ++decision.recovery_confidence_score;
     }
 
@@ -210,42 +212,43 @@ GnssPositionAlignmentAssistDecision EvaluateGnssPositionAlignmentAssistDecision(
     const bool base_gate_passed =
         config.enable_gnss_position_alignment_assist &&
         !inputs.recovery_soft_start_position_active &&
-        inputs.gnss_has_velocity &&
-        inputs.gnss_hdop <= config.gnss_position_alignment_max_hdop &&
-        inputs.gnss_satellites_used >= config.gnss_position_alignment_min_satellites;
+        inputs.preview.gnss_has_velocity &&
+        inputs.preview.gnss_hdop <= config.gnss_position_alignment_max_hdop &&
+        inputs.preview.gnss_satellites_used >=
+            config.gnss_position_alignment_min_satellites;
 
     if (!base_gate_passed) {
         return decision;
     }
 
     decision.nominal_candidate =
-        inputs.position_innovation_norm_m >=
+        inputs.preview.position_innovation_norm_m >=
             config.gnss_position_alignment_innovation_threshold_m &&
-        inputs.velocity_preview_available &&
-        inputs.velocity_nis_preview <=
+        inputs.preview.velocity_preview_available &&
+        inputs.preview.velocity_nis_preview <=
             config.gnss_position_alignment_velocity_nis_threshold &&
-        inputs.course_preview_available &&
-        inputs.course_nis_preview <=
+        inputs.preview.course_preview_available &&
+        inputs.preview.course_nis_preview <=
             config.gnss_position_alignment_course_nis_threshold;
 
     decision.without_course_candidate =
         config.enable_gnss_position_alignment_assist_without_course &&
-        inputs.position_innovation_norm_m >=
+        inputs.preview.position_innovation_norm_m >=
             config.gnss_position_alignment_innovation_threshold_m &&
-        inputs.velocity_preview_available &&
-        inputs.velocity_nis_preview <=
+        inputs.preview.velocity_preview_available &&
+        inputs.preview.velocity_nis_preview <=
             config.gnss_position_alignment_velocity_nis_threshold &&
-        !inputs.course_preview_available &&
-        inputs.gnss_speed_mps >=
+        !inputs.preview.course_preview_available &&
+        inputs.preview.gnss_speed_mps >=
             config.gnss_position_alignment_without_course_min_speed_mps &&
-        inputs.gnss_speed_mps <=
+        inputs.preview.gnss_speed_mps <=
             config.gnss_position_alignment_without_course_max_speed_mps;
 
     decision.near_static_candidate =
         config.enable_gnss_position_alignment_assist_near_static &&
-        inputs.position_innovation_norm_m >=
+        inputs.preview.position_innovation_norm_m >=
             config.gnss_position_alignment_innovation_threshold_m &&
-        inputs.gnss_speed_mps <=
+        inputs.preview.gnss_speed_mps <=
             config.gnss_position_alignment_near_static_max_speed_mps;
 
     if (decision.nominal_candidate ||
@@ -291,6 +294,84 @@ GnssPositionAlignmentAssistDecision EvaluateGnssPositionAlignmentAssistDecision(
         );
     }
 
+    return decision;
+}
+
+GnssPositionPreviewSupervisorDecision EvaluateGnssPositionPreviewSupervisorDecision(
+    const VehicleEskf3DConfig& config,
+    const GnssPositionPreviewSupervisorInputs& inputs
+) {
+    GnssPositionPreviewSupervisorDecision decision{};
+
+    // 这条 supervisor helper 做的事很简单：
+    // - 先拿同一份 preview bundle
+    // - 再把 alignment assist / recovery confidence 两类策略结果一起算出来
+    //
+    // 大白话：
+    // - VehicleEskf3D 不再自己到处传一串零散标量
+    // - 它只负责“构建这帧 preview 数据”和“执行真正的 KF 更新”
+    decision.alignment_assist =
+        EvaluateGnssPositionAlignmentAssistDecision(
+            config,
+            GnssPositionAlignmentAssistInputs{
+                inputs.recovery_soft_start_position_active,
+                inputs.previous_consecutive_candidate_count,
+                inputs.preview,
+            }
+        );
+    decision.recovery_confidence =
+        EvaluateGnssRecoveryConfidenceDecision(
+            config,
+            GnssRecoveryConfidenceInputs{
+                inputs.recovery_fix_index_after_warmup,
+                inputs.position_nis,
+                inputs.preview,
+            }
+    );
+    return decision;
+}
+
+GnssExternalAntennaPositionStateUpdateDecision
+EvaluateGnssExternalAntennaPositionStateUpdateDecision(
+    const VehicleEskf3DConfig& config,
+    const GnssExternalAntennaPositionStateUpdateInputs& inputs
+) {
+    GnssExternalAntennaPositionStateUpdateDecision decision{};
+
+    // 这条 helper 只负责回答一个问题：
+    // 当前这帧 external antenna GNSS position，
+    // 能不能安全地对 antenna x/y 开正门。
+    //
+    // 大白话：
+    // - 数学上它本来就观到了天线杆臂
+    // - 但工程上太容易和位置误差互相背锅
+    // - 所以要先让速度 / course 预检、GNSS 基本质量、连续健康 fix 数一起过关
+    const bool base_gate_passed =
+        config.enable_gnss_position_external_antenna_xy_state_update &&
+        !inputs.recovery_soft_start_position_active &&
+        inputs.consecutive_stable_fix_count >=
+            config.gnss_position_external_antenna_xy_state_min_consecutive_fixes &&
+        inputs.abs_yaw_rate_radps >=
+            config.device_to_gnss_antenna_xy_state_min_observable_yaw_rate_radps &&
+        inputs.preview.gnss_has_velocity &&
+        inputs.preview.gnss_hdop <=
+            config.gnss_position_external_antenna_xy_state_max_hdop &&
+        inputs.preview.gnss_satellites_used >=
+            config.gnss_position_external_antenna_xy_state_min_satellites &&
+        inputs.preview.gnss_speed_mps >=
+            config.gnss_position_external_antenna_xy_state_min_speed_mps;
+
+    if (!base_gate_passed) {
+        return decision;
+    }
+
+    decision.allow_position_to_update_device_to_gnss_antenna_xy =
+        inputs.preview.velocity_preview_available &&
+        inputs.preview.velocity_nis_preview <=
+            config.gnss_position_external_antenna_xy_state_max_velocity_nis_preview &&
+        inputs.preview.course_preview_available &&
+        inputs.preview.course_nis_preview <=
+            config.gnss_position_external_antenna_xy_state_max_course_nis_preview;
     return decision;
 }
 

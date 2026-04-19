@@ -8,7 +8,7 @@
 
 namespace ins_fusion::core {
 
-inline constexpr std::size_t kVehicleEskfErrorStateDim = 17;
+inline constexpr std::size_t kVehicleEskfErrorStateDim = 21;
 
 struct Vector3 {
     double x{0.0};
@@ -64,6 +64,21 @@ struct GnssFix {
 // The filter consumes GNSS in a local frame after projection from WGS84.
 struct LocalGnssMeasurement {
     std::int64_t timestamp_ms{0};
+    // 这里保存的是 GNSS 原始量测在 local NED 下的数值。
+    //
+    // 物理上它通常更接近“GNSS 天线点”：
+    // - position 是天线点位置
+    // - velocity 是天线点速度
+    //
+    // 但滤波器真正按哪个参考点去解释，
+    // 由外层 measurement-model bundle 和配置决定：
+    // - 设备点
+    // - 车辆参考点
+    // - 外部天线点
+    //
+    // 大白话：
+    // - 这一层先只负责把 GNSS 原始数据送进来
+    // - 具体这条数据代表“车上哪个点”，后面再通过几何去翻译
     Vector3 position_ned_m{};
     Vector3 velocity_ned_mps{};
     bool has_position{false};
@@ -76,6 +91,16 @@ struct LocalGnssMeasurement {
 
 struct NominalState3D {
     std::int64_t timestamp_ms{0};
+    // 当前 nominal state 的位置/速度统一定义在“设备点 / IMU 点”。
+    //
+    // GNSS 原始量测不一定就在这个点上：
+    // - 如果 GNSS 天线和设备点重合，更新可以直接落到这里
+    // - 如果 GNSS 量的是外部天线点或车辆参考点，
+    //   就先通过几何换算回设备点，再更新 nominal
+    //
+    // wheel / NHC 则相反：
+    // - 它们更像在车辆参考点上成立
+    // - 所以会从设备点 nominal 先投影到车辆参考点再工作
     Vector3 position_ned_m{};
     Vector3 velocity_ned_mps{};
     Quaternion q_nb{};
@@ -95,6 +120,30 @@ struct NominalState3D {
     // - 先把“course 参考和内部 yaw 参考之间那点慢偏差”正式建成一个状态
     // - 但先别让它每一帧都去改 IMU 外参旋转
     double yaw_mount_residual_rad{0.0};
+    // 19A 第一版只把 vehicle reference lever-arm 的 x/y 当成慢状态。
+    //
+    // 这里的语义仍然是：
+    // - 车辆约束更像在哪个参考点上成立
+    // - 设备/IMU 相对这个参考点有一个前向/右向偏移
+    //
+    // 大白话：
+    // - 车转弯时，设备点会因为“离车体参考点有点远”而多出一份刚体速度
+    // - 这两个状态就是让滤波器慢慢学会“这个前后/左右偏了多少”
+    //
+    // 当前 19A 只让它们进入 wheel / NHC 量测链。
+    double lever_arm_x_m{0.0};
+    double lever_arm_y_m{0.0};
+    // 设备点 / IMU 点到 GNSS 外部天线点的 x/y 平面偏移慢状态。
+    //
+    // 当前阶段只先做 x/y：
+    // - x/y 在车载平面转弯工况下更容易从 GNSS velocity 看出来
+    // - z 先继续沿用固定配置，避免把问题一次扩得太重
+    //
+    // 大白话：
+    // - 先让滤波器慢慢学“GNSS 天线相对 IMU 前后/左右差了多少”
+    // - 但先别一上来连上下高度一起在线估
+    double device_to_gnss_antenna_x_m{0.0};
+    double device_to_gnss_antenna_y_m{0.0};
     bool initialized{false};
 };
 
@@ -142,6 +191,13 @@ struct VectorMeasurementDebug {
     Vector3 measured{};
     Vector3 predicted{};
     Vector3 innovation{};
+    // 记录这条量测自己那一步 Kalman update 提出的误差态校正量。
+    //
+    // 大白话：
+    // - position update 和 velocity update 是分两步顺序执行的
+    // - 这里就是把“这一步单独想改多少”留档
+    // - 方便后面追责：到底是谁把状态往哪边推了
+    std::array<double, kVehicleEskfErrorStateDim> correction_dx{};
     double nis{0.0};
     double gate{0.0};
 };
@@ -200,6 +256,13 @@ struct FilterDebugRecord {
     double current_forward_speed_mps{0.0};
     double current_lateral_speed_mps{0.0};
     double current_vertical_speed_mps{0.0};
+    // 这一组是“当前由 nominal state 推出来的车辆参考点解”。
+    //
+    // 大白话：
+    // - state.position / state.velocity 仍然是设备点
+    // - 这里额外给出把 lever-arm 几何折回去后的车辆参考点位置/速度
+    Vector3 current_vehicle_reference_position_ned_m{};
+    Vector3 current_vehicle_reference_velocity_ned_mps{};
     Vector3 imu_body_gyro_radps{};
     Vector3 imu_body_accel_mps2{};
     StaticDetectionDebug static_detection{};
@@ -248,8 +311,14 @@ struct ReplayHistory {
 
 struct NavSolution {
     std::int64_t timestamp_ms{0};
+    // `position_ned_m` / `velocity_ned_mps` 继续保留为设备点解。
+    //
+    // 为了兼容现有脚本和输出格式，这里不改老字段名；
+    // 但后面新增一组 `vehicle_reference_*` 字段，把参考点语义显式补出来。
     Vector3 position_ned_m{};
     Vector3 velocity_ned_mps{};
+    Vector3 vehicle_reference_position_ned_m{};
+    Vector3 vehicle_reference_velocity_ned_mps{};
     Quaternion q_nb{};
     double roll_rad{0.0};
     double pitch_rad{0.0};
@@ -278,6 +347,16 @@ struct FusionModeStatus {
     // 这是滤波器内部显式状态，不再只是 RealtimeFusion 外层的观察量。
     double yaw_mount_state_rad{0.0};
     double yaw_mount_state_std_rad{0.0};
+    // 19A 第一版的 lever-arm x/y 显式状态与标准差。
+    double lever_arm_x_state_m{0.0};
+    double lever_arm_y_state_m{0.0};
+    double lever_arm_x_state_std_m{0.0};
+    double lever_arm_y_state_std_m{0.0};
+    // GNSS 外部天线点相对设备点的 x/y 显式状态与标准差。
+    double device_to_gnss_antenna_x_state_m{0.0};
+    double device_to_gnss_antenna_y_state_m{0.0};
+    double device_to_gnss_antenna_x_state_std_m{0.0};
+    double device_to_gnss_antenna_y_state_std_m{0.0};
 };
 
 struct FusionOutput {

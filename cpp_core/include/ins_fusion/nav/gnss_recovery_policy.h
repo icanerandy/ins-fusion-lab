@@ -51,16 +51,30 @@ bool IsGnssRecoveryStableFixMeasurement(
     const core::LocalGnssMeasurement& gnss
 );
 
-struct GnssRecoveryConfidenceInputs {
-    int recovery_fix_index_after_warmup{0};
-    double position_nis{std::numeric_limits<double>::infinity()};
+// 同一帧 GNSS 在进入真正 KF 更新前，先做一轮“预检”：
+// - 位置创新大不大
+// - 速度预览 NIS 好不好
+// - course 预览 NIS 好不好
+//
+// 这个 bundle 的职责就是把这些预检结果收拢成一份共享输入，
+// 让 recovery confidence、position alignment assist 等策略
+// 基于同一份 preview 数据做判断。
+struct GnssPositionPreviewBundle {
     bool gnss_has_velocity{false};
     double gnss_hdop{std::numeric_limits<double>::infinity()};
     int gnss_satellites_used{0};
+    double gnss_speed_mps{0.0};
+    double position_innovation_norm_m{0.0};
     bool velocity_preview_available{false};
     double velocity_nis_preview{std::numeric_limits<double>::infinity()};
     bool course_preview_available{false};
     double course_nis_preview{std::numeric_limits<double>::infinity()};
+};
+
+struct GnssRecoveryConfidenceInputs {
+    int recovery_fix_index_after_warmup{0};
+    double position_nis{std::numeric_limits<double>::infinity()};
+    GnssPositionPreviewBundle preview{};
 };
 
 struct GnssRecoveryConfidenceDecision {
@@ -102,16 +116,8 @@ enum class GnssPositionAlignmentAssistMode {
 
 struct GnssPositionAlignmentAssistInputs {
     bool recovery_soft_start_position_active{false};
-    bool gnss_has_velocity{false};
-    double gnss_hdop{std::numeric_limits<double>::infinity()};
-    int gnss_satellites_used{0};
-    double position_innovation_norm_m{0.0};
-    bool velocity_preview_available{false};
-    double velocity_nis_preview{std::numeric_limits<double>::infinity()};
-    bool course_preview_available{false};
-    double course_nis_preview{std::numeric_limits<double>::infinity()};
-    double gnss_speed_mps{0.0};
     int previous_consecutive_candidate_count{0};
+    GnssPositionPreviewBundle preview{};
 };
 
 struct GnssPositionAlignmentAssistDecision {
@@ -128,6 +134,41 @@ struct GnssPositionAlignmentAssistDecision {
 GnssPositionAlignmentAssistDecision EvaluateGnssPositionAlignmentAssistDecision(
     const VehicleEskf3DConfig& config,
     const GnssPositionAlignmentAssistInputs& inputs
+);
+
+struct GnssPositionPreviewSupervisorInputs {
+    bool recovery_soft_start_position_active{false};
+    int recovery_fix_index_after_warmup{0};
+    int previous_consecutive_candidate_count{0};
+    double position_nis{std::numeric_limits<double>::infinity()};
+    GnssPositionPreviewBundle preview{};
+};
+
+struct GnssPositionPreviewSupervisorDecision {
+    GnssPositionAlignmentAssistDecision alignment_assist{};
+    GnssRecoveryConfidenceDecision recovery_confidence{};
+};
+
+GnssPositionPreviewSupervisorDecision EvaluateGnssPositionPreviewSupervisorDecision(
+    const VehicleEskf3DConfig& config,
+    const GnssPositionPreviewSupervisorInputs& inputs
+);
+
+struct GnssExternalAntennaPositionStateUpdateInputs {
+    bool recovery_soft_start_position_active{false};
+    int consecutive_stable_fix_count{0};
+    double abs_yaw_rate_radps{0.0};
+    GnssPositionPreviewBundle preview{};
+};
+
+struct GnssExternalAntennaPositionStateUpdateDecision {
+    bool allow_position_to_update_device_to_gnss_antenna_xy{false};
+};
+
+GnssExternalAntennaPositionStateUpdateDecision
+EvaluateGnssExternalAntennaPositionStateUpdateDecision(
+    const VehicleEskf3DConfig& config,
+    const GnssExternalAntennaPositionStateUpdateInputs& inputs
 );
 
 bool IsGnssReacquisitionCandidateMeasurement(

@@ -107,6 +107,10 @@ ins_fusion::core::Vector3 RotateBodyVelocityToNav(
     };
 }
 
+double VectorNorm(const ins_fusion::core::Vector3& value) {
+    return std::sqrt(value.x * value.x + value.y * value.y + value.z * value.z);
+}
+
 void Require(bool condition, const std::string& message) {
     if (!condition) {
         throw std::runtime_error(message);
@@ -1042,13 +1046,13 @@ void TestGnssRecoveryConfidenceDecisionScoresStablePreview() {
     GnssRecoveryConfidenceInputs inputs{};
     inputs.recovery_fix_index_after_warmup = 1;
     inputs.position_nis = 0.8;
-    inputs.gnss_has_velocity = true;
-    inputs.gnss_hdop = 1.2;
-    inputs.gnss_satellites_used = 10;
-    inputs.velocity_preview_available = true;
-    inputs.velocity_nis_preview = 0.3;
-    inputs.course_preview_available = true;
-    inputs.course_nis_preview = 0.4;
+    inputs.preview.gnss_has_velocity = true;
+    inputs.preview.gnss_hdop = 1.2;
+    inputs.preview.gnss_satellites_used = 10;
+    inputs.preview.velocity_preview_available = true;
+    inputs.preview.velocity_nis_preview = 0.3;
+    inputs.preview.course_preview_available = true;
+    inputs.preview.course_nis_preview = 0.4;
 
     const auto fully_stable = EvaluateGnssRecoveryConfidenceDecision(config, inputs);
     Require(
@@ -1061,7 +1065,7 @@ void TestGnssRecoveryConfidenceDecisionScoresStablePreview() {
         "recovery confidence policy should release velocity and course when all checks pass"
     );
 
-    inputs.course_preview_available = false;
+    inputs.preview.course_preview_available = false;
     const auto no_course_preview = EvaluateGnssRecoveryConfidenceDecision(config, inputs);
     Require(
         no_course_preview.recovery_confidence_score == 3,
@@ -1324,16 +1328,16 @@ void TestGnssPositionAlignmentAssistDecisionSelectsExpectedMode() {
     config.gnss_position_alignment_near_static_position_std_scale = 0.30;
 
     GnssPositionAlignmentAssistInputs nominal_inputs{};
-    nominal_inputs.gnss_has_velocity = true;
-    nominal_inputs.gnss_hdop = 1.0;
-    nominal_inputs.gnss_satellites_used = 10;
-    nominal_inputs.position_innovation_norm_m = 50.0;
-    nominal_inputs.velocity_preview_available = true;
-    nominal_inputs.velocity_nis_preview = 0.3;
-    nominal_inputs.course_preview_available = true;
-    nominal_inputs.course_nis_preview = 0.5;
-    nominal_inputs.gnss_speed_mps = 10.0;
     nominal_inputs.previous_consecutive_candidate_count = 2;
+    nominal_inputs.preview.gnss_has_velocity = true;
+    nominal_inputs.preview.gnss_hdop = 1.0;
+    nominal_inputs.preview.gnss_satellites_used = 10;
+    nominal_inputs.preview.position_innovation_norm_m = 50.0;
+    nominal_inputs.preview.velocity_preview_available = true;
+    nominal_inputs.preview.velocity_nis_preview = 0.3;
+    nominal_inputs.preview.course_preview_available = true;
+    nominal_inputs.preview.course_nis_preview = 0.5;
+    nominal_inputs.preview.gnss_speed_mps = 10.0;
 
     const auto nominal = EvaluateGnssPositionAlignmentAssistDecision(
         config,
@@ -1353,8 +1357,8 @@ void TestGnssPositionAlignmentAssistDecisionSelectsExpectedMode() {
     );
 
     GnssPositionAlignmentAssistInputs low_speed_inputs = nominal_inputs;
-    low_speed_inputs.course_preview_available = false;
-    low_speed_inputs.gnss_speed_mps = 2.5;
+    low_speed_inputs.preview.course_preview_available = false;
+    low_speed_inputs.preview.gnss_speed_mps = 2.5;
     low_speed_inputs.previous_consecutive_candidate_count = 1;
 
     const auto without_course = EvaluateGnssPositionAlignmentAssistDecision(
@@ -1371,10 +1375,11 @@ void TestGnssPositionAlignmentAssistDecisionSelectsExpectedMode() {
     );
 
     GnssPositionAlignmentAssistInputs near_static_inputs = nominal_inputs;
-    near_static_inputs.velocity_preview_available = false;
-    near_static_inputs.velocity_nis_preview = std::numeric_limits<double>::infinity();
-    near_static_inputs.course_preview_available = false;
-    near_static_inputs.gnss_speed_mps = 0.2;
+    near_static_inputs.preview.velocity_preview_available = false;
+    near_static_inputs.preview.velocity_nis_preview =
+        std::numeric_limits<double>::infinity();
+    near_static_inputs.preview.course_preview_available = false;
+    near_static_inputs.preview.gnss_speed_mps = 0.2;
     near_static_inputs.previous_consecutive_candidate_count = 1;
 
     const auto near_static = EvaluateGnssPositionAlignmentAssistDecision(
@@ -1391,12 +1396,77 @@ void TestGnssPositionAlignmentAssistDecisionSelectsExpectedMode() {
     );
 
     GnssPositionAlignmentAssistInputs miss_inputs = nominal_inputs;
-    miss_inputs.position_innovation_norm_m = 5.0;
+    miss_inputs.preview.position_innovation_norm_m = 5.0;
     const auto miss = EvaluateGnssPositionAlignmentAssistDecision(config, miss_inputs);
     Require(
         miss.next_consecutive_candidate_count == 0 &&
             miss.active_mode == GnssPositionAlignmentAssistMode::kNone,
         "alignment assist policy should reset the counter when the candidate conditions are no longer met"
+    );
+}
+
+void TestGnssPositionPreviewSupervisorDecisionSharesCommonPreviewBundle() {
+    using ins_fusion::nav::EvaluateGnssPositionPreviewSupervisorDecision;
+    using ins_fusion::nav::GnssPositionAlignmentAssistMode;
+    using ins_fusion::nav::GnssPositionPreviewSupervisorInputs;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_gnss_position_alignment_assist = true;
+    config.gnss_position_alignment_innovation_threshold_m = 20.0;
+    config.gnss_position_alignment_velocity_nis_threshold = 1.0;
+    config.gnss_position_alignment_course_nis_threshold = 1.0;
+    config.gnss_position_alignment_min_consecutive_fixes = 3;
+    config.gnss_position_alignment_position_std_scale = 0.20;
+    config.gnss_position_alignment_max_hdop = 2.0;
+    config.gnss_position_alignment_min_satellites = 8;
+    config.enable_gnss_recovery_soft_start = true;
+    config.enable_gnss_recovery_confidence_release = true;
+    config.gnss_recovery_release_velocity_course_position_nis_threshold = 0.1;
+    config.gnss_recovery_confidence_position_nis_threshold = 10.0;
+    config.gnss_recovery_confidence_velocity_nis_threshold = 1.0;
+    config.gnss_recovery_confidence_course_nis_threshold = 1.0;
+    config.gnss_recovery_confidence_max_hdop = 2.0;
+    config.gnss_recovery_confidence_min_satellites = 8;
+    config.gnss_recovery_confidence_release_velocity_min_score = 3;
+    config.gnss_recovery_confidence_release_course_min_score = 4;
+
+    GnssPositionPreviewSupervisorInputs inputs{};
+    inputs.recovery_soft_start_position_active = false;
+    inputs.recovery_fix_index_after_warmup = 1;
+    inputs.previous_consecutive_candidate_count = 2;
+    inputs.position_nis = 0.8;
+    inputs.preview.gnss_has_velocity = true;
+    inputs.preview.gnss_hdop = 1.0;
+    inputs.preview.gnss_satellites_used = 10;
+    inputs.preview.gnss_speed_mps = 10.0;
+    inputs.preview.position_innovation_norm_m = 50.0;
+    inputs.preview.velocity_preview_available = true;
+    inputs.preview.velocity_nis_preview = 0.3;
+    inputs.preview.course_preview_available = true;
+    inputs.preview.course_nis_preview = 0.4;
+
+    const auto decision = EvaluateGnssPositionPreviewSupervisorDecision(config, inputs);
+    Require(
+        decision.alignment_assist.active_mode == GnssPositionAlignmentAssistMode::kNominal,
+        "preview supervisor should reuse the shared preview bundle to select nominal alignment assist"
+    );
+    Require(
+        decision.alignment_assist.next_consecutive_candidate_count == 3,
+        "preview supervisor should pass the previous candidate counter through to alignment assist"
+    );
+    Require(
+        !decision.recovery_confidence.release_velocity_and_course_for_low_position_nis,
+        "preview supervisor test should keep low-position-NIS release disabled so confidence scoring is the active path"
+    );
+    Require(
+        decision.recovery_confidence.recovery_confidence_score == 4,
+        "preview supervisor should reuse the same preview bundle for recovery confidence scoring"
+    );
+    Require(
+        decision.recovery_confidence.release_velocity_for_confidence &&
+            decision.recovery_confidence.release_course_for_confidence,
+        "preview supervisor should let recovery confidence release velocity/course when all preview checks pass"
     );
 }
 
@@ -2513,6 +2583,1214 @@ void TestWheelLeverArmCompensationUsesVehicleReferenceForwardSpeed() {
     );
 }
 
+void TestNhcLeverArmXStateCompensatesVehicleReferenceLateralVelocity() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_vehicle_reference_lever_arm_compensation = true;
+    config.enable_vehicle_reference_lever_arm_xy_state = true;
+    config.enable_nhc_motion_gate = false;
+    config.enable_nhc_adaptive_noise = false;
+    config.enable_nhc_outage_aware_gate = false;
+    config.vehicle_ref_to_imu_x_m = 1.0;
+    config.wheel_speed_std_mps = 0.2;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.5, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.lever_arm_x_m = 1.0;
+    state.lever_arm_y_m = 0.0;
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -9.81};
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+
+    const auto result = filter.UpdateNhcConstraint(1000, wheel, imu);
+
+    Require(
+        result.debug.nhc_velocity.accepted,
+        "NHC lever-arm-x smoke test should accept a correctly compensated turn sample"
+    );
+    Require(
+        std::abs(result.debug.nhc_velocity.predicted.x) < 1e-6,
+        "lever-arm x state should remove turn-induced lateral velocity at vehicle reference"
+    );
+    Require(
+        std::abs(result.debug.nhc_velocity.innovation.x) < 1e-6,
+        "with correct lever-arm x state the NHC lateral innovation should be near zero"
+    );
+}
+
+void TestLeverArmXyStateDoesNotMoveUnderStraightLineUnobservableUpdates() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_vehicle_reference_lever_arm_compensation = true;
+    config.enable_vehicle_reference_lever_arm_xy_state = true;
+    config.enable_nhc_motion_gate = false;
+    config.enable_nhc_adaptive_noise = false;
+    config.enable_nhc_outage_aware_gate = false;
+    config.vehicle_reference_lever_arm_xy_state_min_observable_yaw_rate_radps = 0.03;
+    config.wheel_speed_std_mps = 0.2;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{9.0, 0.4, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.lever_arm_x_m = 1.2;
+    state.lever_arm_y_m = -0.6;
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-3;
+    // 故意注入 lever-arm x/y 与可观测速度状态的交叉协方差。
+    //
+    // 大白话：
+    // - 如果没有“直行低激励先保护 lever-arm 状态”这层护栏
+    // - 那么 wheel / NHC 的创新就可能顺着这些交叉项，偷偷把 lever-arm 拉偏
+    covariance(VehicleEskf3D::kLeverArmX, VehicleEskf3D::kVelE) = 5e-4;
+    covariance(VehicleEskf3D::kVelE, VehicleEskf3D::kLeverArmX) = 5e-4;
+    covariance(VehicleEskf3D::kLeverArmY, VehicleEskf3D::kVelN) = 5e-4;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kLeverArmY) = 5e-4;
+    filter.SetCovariance(covariance);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 100;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -9.81};
+    filter.Predict(imu);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 200;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+
+    const double lever_arm_x_before = filter.state().lever_arm_x_m;
+    const double lever_arm_y_before = filter.state().lever_arm_y_m;
+
+    const auto wheel_result = filter.UpdateWheelSpeed(wheel);
+    const auto nhc_result = filter.UpdateNhcConstraint(200, wheel, imu);
+
+    Require(
+        wheel_result.debug.wheel_speed.accepted,
+        "straight-line unobservability smoke test should still accept the wheel update"
+    );
+    Require(
+        nhc_result.debug.nhc_velocity.accepted,
+        "straight-line unobservability smoke test should still accept the NHC update"
+    );
+    Require(
+        std::abs(filter.state().lever_arm_x_m - lever_arm_x_before) < 1e-8,
+        "lever-arm x state should stay frozen when yaw excitation is too small"
+    );
+    Require(
+        std::abs(filter.state().lever_arm_y_m - lever_arm_y_before) < 1e-8,
+        "lever-arm y state should stay frozen when yaw excitation is too small"
+    );
+}
+
+void TestLeverArmXyStateRequiresConsistentGnssVelocityWhenGnssOnline() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    const auto make_config = [](bool enable_consistency_gate) {
+        VehicleEskf3DConfig config{};
+        config.enable_full_3d_nominal_attitude = false;
+        config.enable_tilt_leveling = false;
+        config.enable_static_tilt_update = false;
+        config.enable_gnss_recovery_warmup = false;
+        config.enable_gnss_reacquisition = false;
+        config.enable_vehicle_reference_lever_arm_compensation = true;
+        config.enable_vehicle_reference_lever_arm_xy_state = true;
+        config.enable_vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_gate =
+            enable_consistency_gate;
+        config.enable_nhc_motion_gate = false;
+        config.enable_nhc_adaptive_noise = false;
+        config.enable_nhc_outage_aware_gate = false;
+        config.vehicle_reference_lever_arm_xy_state_min_observable_yaw_rate_radps = 0.03;
+        config.gnss_velocity_nis_gate = 25.0;
+        config.vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_nis = 4.0;
+        return config;
+    };
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.5, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.lever_arm_x_m = 0.0;
+    state.lever_arm_y_m = 0.0;
+
+    VehicleEskf3D protected_filter{make_config(true)};
+    VehicleEskf3D unprotected_filter{make_config(false)};
+    protected_filter.Initialize(state);
+    unprotected_filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-3;
+    covariance(VehicleEskf3D::kLeverArmX, VehicleEskf3D::kLeverArmX) = 1.0;
+    covariance(VehicleEskf3D::kVelE, VehicleEskf3D::kVelE) = 0.5;
+    protected_filter.SetCovariance(covariance);
+    unprotected_filter.SetCovariance(covariance);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1000;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    gnss.velocity_ned_mps = Vector3{10.0, 5.5, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 12;
+
+    const auto protected_gnss_result = protected_filter.UpdateGnssPosition(gnss);
+    const auto unprotected_gnss_result = unprotected_filter.UpdateGnssPosition(gnss);
+
+    Require(
+        protected_gnss_result.debug.gnss_position.accepted,
+        "protected filter should accept GNSS position before consistency-gate test"
+    );
+    Require(
+        unprotected_gnss_result.debug.gnss_position.accepted,
+        "unprotected filter should accept GNSS position before consistency-gate test"
+    );
+    Require(
+        protected_gnss_result.debug.gnss_velocity.accepted,
+        "protected filter should still accept GNSS velocity update before applying consistency gate"
+    );
+    Require(
+        unprotected_gnss_result.debug.gnss_velocity.accepted,
+        "unprotected filter should also accept GNSS velocity update in this comparison test"
+    );
+    Require(
+        protected_gnss_result.debug.gnss_velocity.nis >
+            make_config(true)
+                .vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_nis,
+        "protected filter should see a GNSS velocity that is acceptable for KF update but too inconsistent to release lever-arm"
+    );
+    Require(
+        protected_gnss_result.note.find("keep lever-arm xy frozen") != std::string::npos,
+        "protected GNSS note should explain that accepted velocity still failed lever-arm consistency"
+    );
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1100;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -9.81};
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1100;
+    wheel.valid = true;
+    wheel.speed_mps = 10.0;
+
+    const double protected_lever_arm_x_before = protected_filter.state().lever_arm_x_m;
+    const double unprotected_lever_arm_x_before = unprotected_filter.state().lever_arm_x_m;
+
+    const auto protected_nhc_result = protected_filter.UpdateNhcConstraint(1100, wheel, imu);
+    const auto unprotected_nhc_result = unprotected_filter.UpdateNhcConstraint(1100, wheel, imu);
+
+    Require(
+        protected_nhc_result.debug.nhc_velocity.accepted,
+        "protected filter should still accept NHC update when consistency gate freezes lever-arm"
+    );
+    Require(
+        unprotected_nhc_result.debug.nhc_velocity.accepted,
+        "unprotected filter should accept NHC update in this comparison smoke test"
+    );
+    Require(
+        std::abs(protected_filter.state().lever_arm_x_m - protected_lever_arm_x_before) < 1e-9,
+        "protected filter should keep lever-arm x frozen after inconsistent GNSS velocity"
+    );
+    Require(
+        std::abs(unprotected_filter.state().lever_arm_x_m - unprotected_lever_arm_x_before) >
+            1e-3,
+        "without consistency gate the same NHC update should move lever-arm x"
+    );
+    Require(
+        protected_nhc_result.note.find("gnss velocity consistency failed") != std::string::npos,
+        "protected NHC note should explain lever-arm freeze by failed GNSS velocity consistency"
+    );
+}
+
+void TestGnssPositionVelocityKeepDevicePointSemantics() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_vehicle_reference_lever_arm_compensation = true;
+    config.enable_vehicle_reference_lever_arm_xy_state = true;
+    config.gnss_course_update_speed_mps = 100.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.5, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.lever_arm_x_m = 1.0;
+    state.lever_arm_y_m = 2.0;
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    const auto vehicle_ref_position = filter.current_vehicle_reference_position_ned_m();
+    const auto vehicle_ref_velocity = filter.current_vehicle_reference_velocity_ned_mps();
+
+    Require(
+        std::abs(vehicle_ref_position.x - 9.0) < 1e-9 &&
+            std::abs(vehicle_ref_position.y - 18.0) < 1e-9,
+        "vehicle-reference position should subtract rotated lever-arm from device-point state"
+    );
+    Require(
+        std::abs(vehicle_ref_velocity.x - 11.0) < 1e-9 &&
+            std::abs(vehicle_ref_velocity.y) < 1e-9,
+        "vehicle-reference velocity should remove rigid-body turn component from device-point state"
+    );
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = state.position_ned_m;
+    gnss.velocity_ned_mps = state.velocity_ned_mps;
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 12;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "device-point GNSS position should be accepted in semantics smoke test"
+    );
+    Require(
+        result.debug.gnss_velocity.accepted,
+        "device-point GNSS velocity should be accepted in semantics smoke test"
+    );
+    Require(
+        VectorNorm(result.debug.gnss_position.innovation) < 1e-9,
+        "GNSS position innovation should stay near zero when measurement matches device-point state"
+    );
+    Require(
+        VectorNorm(result.debug.gnss_velocity.innovation) < 1e-9,
+        "GNSS velocity innovation should stay near zero when measurement matches device-point state"
+    );
+    Require(
+        std::abs(result.debug.gnss_position.predicted.x - state.position_ned_m.x) < 1e-9 &&
+            std::abs(result.debug.gnss_position.predicted.y - state.position_ned_m.y) < 1e-9,
+        "GNSS position predicted value should use device-point state, not vehicle-reference state"
+    );
+    Require(
+        std::abs(result.debug.gnss_velocity.predicted.x - state.velocity_ned_mps.x) < 1e-9 &&
+            std::abs(result.debug.gnss_velocity.predicted.y - state.velocity_ned_mps.y) < 1e-9,
+        "GNSS velocity predicted value should use device-point state, not vehicle-reference state"
+    );
+}
+
+void TestGnssPositionVelocityDoNotDriveLeverArmXyUnderDevicePointSemantics() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_vehicle_reference_lever_arm_compensation = true;
+    config.enable_vehicle_reference_lever_arm_xy_state = true;
+    config.gnss_course_update_speed_mps = 100.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+    state.velocity_ned_mps = Vector3{5.0, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.lever_arm_x_m = 1.2;
+    state.lever_arm_y_m = -0.7;
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-6;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kPosN) = 100.0;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kVelN) = 25.0;
+    covariance(VehicleEskf3D::kLeverArmX, VehicleEskf3D::kLeverArmX) = 1.0;
+    covariance(VehicleEskf3D::kLeverArmY, VehicleEskf3D::kLeverArmY) = 1.0;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kLeverArmX) = 2.0;
+    covariance(VehicleEskf3D::kLeverArmX, VehicleEskf3D::kPosN) = 2.0;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kLeverArmY) = -1.0;
+    covariance(VehicleEskf3D::kLeverArmY, VehicleEskf3D::kVelN) = -1.0;
+    filter.SetCovariance(covariance);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1000;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{10.0, 0.0, 0.0};
+    gnss.velocity_ned_mps = Vector3{8.0, 0.0, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 10;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "GNSS position should be accepted in device-point lever-arm protection smoke test"
+    );
+    Require(
+        result.debug.gnss_velocity.accepted,
+        "GNSS velocity should be accepted in device-point lever-arm protection smoke test"
+    );
+    Require(
+        std::abs(result.state.lever_arm_x_m - state.lever_arm_x_m) < 1e-9,
+        "GNSS position should not directly drive lever-arm x under device-point semantics"
+    );
+    Require(
+        std::abs(result.state.lever_arm_y_m - state.lever_arm_y_m) < 1e-9,
+        "GNSS velocity should not directly drive lever-arm y under device-point semantics"
+    );
+    Require(
+        std::abs(result.debug.gnss_position.correction_dx[VehicleEskf3D::kLeverArmX]) < 1e-12,
+        "device-point GNSS position dx should not contain direct lever-arm x correction"
+    );
+    Require(
+        std::abs(result.debug.gnss_velocity.correction_dx[VehicleEskf3D::kLeverArmY]) < 1e-12,
+        "device-point GNSS velocity dx should not contain direct lever-arm y correction"
+    );
+}
+
+void TestGnssPositionVelocityUseExternalAntennaSemantics() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_vehicle_reference_lever_arm_compensation = true;
+    config.enable_vehicle_reference_lever_arm_xy_state = true;
+    config.enable_gnss_position_external_antenna_measurement = true;
+    config.enable_gnss_velocity_external_antenna_measurement = true;
+    config.device_to_gnss_antenna_x_m = 0.8;
+    config.device_to_gnss_antenna_y_m = -0.4;
+    config.device_to_gnss_antenna_z_m = 0.0;
+    config.gnss_course_update_speed_mps = 100.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.5, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.lever_arm_x_m = 1.0;
+    state.lever_arm_y_m = 2.0;
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{10.8, 19.6, 0.0};
+    gnss.velocity_ned_mps = Vector3{10.2, 0.9, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 12;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "external-antenna GNSS position should be accepted in semantics smoke test"
+    );
+    Require(
+        result.debug.gnss_velocity.accepted,
+        "external-antenna GNSS velocity should be accepted in semantics smoke test"
+    );
+    Require(
+        VectorNorm(result.debug.gnss_position.innovation) < 1e-9,
+        "external-antenna GNSS position innovation should stay near zero when measurement matches antenna point"
+    );
+    Require(
+        VectorNorm(result.debug.gnss_velocity.innovation) < 1e-9,
+        "external-antenna GNSS velocity innovation should stay near zero when measurement matches antenna point"
+    );
+    Require(
+        std::abs(result.debug.gnss_position.predicted.x - 10.8) < 1e-9 &&
+            std::abs(result.debug.gnss_position.predicted.y - 19.6) < 1e-9,
+        "external-antenna GNSS position predicted value should use antenna geometry"
+    );
+    Require(
+        std::abs(result.debug.gnss_velocity.predicted.x - 10.2) < 1e-9 &&
+            std::abs(result.debug.gnss_velocity.predicted.y - 0.9) < 1e-9,
+        "external-antenna GNSS velocity predicted value should use antenna rigid-body velocity"
+    );
+}
+
+void TestGnssPositionVelocityDoNotDriveLeverArmXyUnderExternalAntennaSemantics() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_vehicle_reference_lever_arm_compensation = true;
+    config.enable_vehicle_reference_lever_arm_xy_state = true;
+    config.enable_gnss_position_external_antenna_measurement = true;
+    config.enable_gnss_velocity_external_antenna_measurement = true;
+    config.device_to_gnss_antenna_x_m = 0.8;
+    config.device_to_gnss_antenna_y_m = -0.4;
+    config.device_to_gnss_antenna_z_m = 0.0;
+    config.gnss_course_update_speed_mps = 100.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.5, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.lever_arm_x_m = 1.2;
+    state.lever_arm_y_m = -0.7;
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-6;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kPosN) = 100.0;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kVelN) = 25.0;
+    covariance(VehicleEskf3D::kLeverArmX, VehicleEskf3D::kLeverArmX) = 1.0;
+    covariance(VehicleEskf3D::kLeverArmY, VehicleEskf3D::kLeverArmY) = 1.0;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kLeverArmX) = 2.0;
+    covariance(VehicleEskf3D::kLeverArmX, VehicleEskf3D::kPosN) = 2.0;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kLeverArmY) = -1.0;
+    covariance(VehicleEskf3D::kLeverArmY, VehicleEskf3D::kVelN) = -1.0;
+    filter.SetCovariance(covariance);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{10.8, 19.6, 0.0};
+    gnss.velocity_ned_mps = Vector3{10.2, 0.9, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 12;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "external-antenna GNSS position should be accepted in lever-arm protection smoke test"
+    );
+    Require(
+        result.debug.gnss_velocity.accepted,
+        "external-antenna GNSS velocity should be accepted in lever-arm protection smoke test"
+    );
+    Require(
+        std::abs(result.state.lever_arm_x_m - state.lever_arm_x_m) < 1e-9,
+        "external-antenna GNSS position should not directly drive vehicle-reference lever-arm x"
+    );
+    Require(
+        std::abs(result.state.lever_arm_y_m - state.lever_arm_y_m) < 1e-9,
+        "external-antenna GNSS velocity should not directly drive vehicle-reference lever-arm y"
+    );
+    Require(
+        std::abs(result.debug.gnss_position.correction_dx[VehicleEskf3D::kLeverArmX]) < 1e-12,
+        "external-antenna GNSS position dx should not contain direct lever-arm x correction"
+    );
+    Require(
+        std::abs(result.debug.gnss_velocity.correction_dx[VehicleEskf3D::kLeverArmY]) < 1e-12,
+        "external-antenna GNSS velocity dx should not contain direct lever-arm y correction"
+    );
+}
+
+void TestGnssVelocityExternalAntennaCanDriveAntennaXyState() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_gnss_position_external_antenna_measurement = true;
+    config.enable_gnss_velocity_external_antenna_measurement = true;
+    config.enable_device_to_gnss_antenna_xy_state = true;
+    config.gnss_position_std_m = 0.1;
+    config.gnss_velocity_std_mps = 0.1;
+    config.gnss_position_nis_gate = 100.0;
+    config.gnss_velocity_nis_gate = 100.0;
+    config.gnss_course_update_speed_mps = 100.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.5, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.device_to_gnss_antenna_x_m = 0.0;
+    state.device_to_gnss_antenna_y_m = 0.0;
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-9;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kVelN) = 0.5;
+    covariance(VehicleEskf3D::kVelE, VehicleEskf3D::kVelE) = 0.5;
+    covariance(VehicleEskf3D::kThetaZ, VehicleEskf3D::kThetaZ) = 1e-6;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaX, VehicleEskf3D::kDeviceToGnssAntennaX) = 4.0;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaY, VehicleEskf3D::kDeviceToGnssAntennaY) = 4.0;
+    filter.SetCovariance(covariance);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    gnss.velocity_ned_mps = Vector3{10.2, 0.9, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 12;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "external-antenna antenna-state smoke test should accept GNSS position"
+    );
+    Require(
+        result.debug.gnss_velocity.accepted,
+        "external-antenna antenna-state smoke test should accept GNSS velocity"
+    );
+    Require(
+        result.state.device_to_gnss_antenna_x_m > 0.5,
+        "external-antenna GNSS velocity should directly pull antenna x toward the true geometry"
+    );
+    Require(
+        result.state.device_to_gnss_antenna_y_m < -0.2,
+        "external-antenna GNSS velocity should directly pull antenna y toward the true geometry"
+    );
+    Require(
+        std::abs(
+            result.debug.gnss_velocity.correction_dx[VehicleEskf3D::kDeviceToGnssAntennaX]
+        ) > 1e-3,
+        "external-antenna GNSS velocity dx should include direct antenna x correction"
+    );
+    Require(
+        std::abs(
+            result.debug.gnss_velocity.correction_dx[VehicleEskf3D::kDeviceToGnssAntennaY]
+        ) > 1e-3,
+        "external-antenna GNSS velocity dx should include direct antenna y correction"
+    );
+}
+
+void TestGnssVelocityExternalAntennaKeepsAntennaXyFrozenUnderLowYawExcitation() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_gnss_position_external_antenna_measurement = true;
+    config.enable_gnss_velocity_external_antenna_measurement = true;
+    config.enable_device_to_gnss_antenna_xy_state = true;
+    config.gnss_position_nis_gate = 100.0;
+    config.gnss_velocity_nis_gate = 100.0;
+    config.gnss_course_update_speed_mps = 100.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{5.0, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.device_to_gnss_antenna_x_m = 1.2;
+    state.device_to_gnss_antenna_y_m = -0.7;
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-6;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kVelN) = 25.0;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaX, VehicleEskf3D::kDeviceToGnssAntennaX) = 1.0;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaY, VehicleEskf3D::kDeviceToGnssAntennaY) = 1.0;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kDeviceToGnssAntennaX) = -1.0;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaX, VehicleEskf3D::kVelN) = -1.0;
+    covariance(VehicleEskf3D::kVelE, VehicleEskf3D::kDeviceToGnssAntennaY) = 1.0;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaY, VehicleEskf3D::kVelE) = 1.0;
+    filter.SetCovariance(covariance);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{11.2, 19.3, 0.0};
+    gnss.velocity_ned_mps = Vector3{8.0, 0.0, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 12;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_velocity.accepted,
+        "low-yaw external-antenna GNSS velocity should still pass the main update"
+    );
+    Require(
+        std::abs(result.state.device_to_gnss_antenna_x_m - state.device_to_gnss_antenna_x_m) < 1e-9,
+        "low-yaw external-antenna GNSS velocity should keep antenna x frozen"
+    );
+    Require(
+        std::abs(result.state.device_to_gnss_antenna_y_m - state.device_to_gnss_antenna_y_m) < 1e-9,
+        "low-yaw external-antenna GNSS velocity should keep antenna y frozen"
+    );
+    Require(
+        std::abs(
+            result.debug.gnss_velocity.correction_dx[VehicleEskf3D::kDeviceToGnssAntennaX]
+        ) < 1e-12,
+        "low-yaw external-antenna GNSS velocity dx should not contain antenna x correction"
+    );
+    Require(
+        std::abs(
+            result.debug.gnss_velocity.correction_dx[VehicleEskf3D::kDeviceToGnssAntennaY]
+        ) < 1e-12,
+        "low-yaw external-antenna GNSS velocity dx should not contain antenna y correction"
+    );
+}
+
+void TestGnssPositionExternalAntennaDoesNotDriveAntennaXyState() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_gnss_position_external_antenna_measurement = true;
+    config.enable_device_to_gnss_antenna_xy_state = true;
+    config.gnss_position_nis_gate = 100.0;
+    config.gnss_course_update_speed_mps = 100.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{5.0, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.device_to_gnss_antenna_x_m = 1.2;
+    state.device_to_gnss_antenna_y_m = -0.7;
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-6;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kPosN) = 100.0;
+    covariance(
+        VehicleEskf3D::kDeviceToGnssAntennaX,
+        VehicleEskf3D::kDeviceToGnssAntennaX
+    ) = 1.0;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kDeviceToGnssAntennaX) = 2.0;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaX, VehicleEskf3D::kPosN) = 2.0;
+    filter.SetCovariance(covariance);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = false;
+    gnss.position_ned_m = Vector3{15.0, 19.3, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 10;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "external-antenna GNSS position should be accepted in antenna-state protection smoke test"
+    );
+    Require(
+        std::abs(result.state.device_to_gnss_antenna_x_m - state.device_to_gnss_antenna_x_m) < 1e-9,
+        "external-antenna GNSS position should not directly drive antenna x"
+    );
+    Require(
+        std::abs(result.state.device_to_gnss_antenna_y_m - state.device_to_gnss_antenna_y_m) < 1e-9,
+        "external-antenna GNSS position should not directly drive antenna y"
+    );
+    Require(
+        std::abs(
+            result.debug.gnss_position.correction_dx[VehicleEskf3D::kDeviceToGnssAntennaX]
+        ) < 1e-12,
+        "external-antenna GNSS position dx should not contain antenna x correction"
+    );
+}
+
+void TestGnssPositionExternalAntennaCanDriveAntennaXyStateWhenPreviewHealthy() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_gnss_position_external_antenna_measurement = true;
+    config.enable_device_to_gnss_antenna_xy_state = true;
+    config.enable_gnss_position_external_antenna_xy_state_update = true;
+    config.gnss_position_external_antenna_xy_state_min_consecutive_fixes = 1;
+    config.gnss_position_external_antenna_xy_state_max_hdop = 2.0;
+    config.gnss_position_external_antenna_xy_state_min_satellites = 8;
+    config.gnss_position_external_antenna_xy_state_min_speed_mps = 5.0;
+    config.gnss_position_external_antenna_xy_state_max_velocity_nis_preview = 1.0;
+    config.gnss_position_external_antenna_xy_state_max_course_nis_preview = 1.0;
+    config.gnss_position_std_m = 0.1;
+    config.gnss_position_nis_gate = 100.0;
+    config.gnss_course_update_speed_mps = 5.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.device_to_gnss_antenna_x_m = 0.0;
+    state.device_to_gnss_antenna_y_m = 0.0;
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-9;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kPosN) = 1e-6;
+    covariance(VehicleEskf3D::kPosE, VehicleEskf3D::kPosE) = 1e-6;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kVelN) = 1e-6;
+    covariance(VehicleEskf3D::kVelE, VehicleEskf3D::kVelE) = 1e-6;
+    covariance(VehicleEskf3D::kThetaZ, VehicleEskf3D::kThetaZ) = 1e-6;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaX, VehicleEskf3D::kDeviceToGnssAntennaX) = 4.0;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaY, VehicleEskf3D::kDeviceToGnssAntennaY) = 4.0;
+    filter.SetCovariance(covariance);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{11.0, 19.5, 0.0};
+    gnss.velocity_ned_mps = Vector3{10.0, 0.0, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 12;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "healthy-preview external-antenna GNSS position should be accepted"
+    );
+    Require(
+        result.state.device_to_gnss_antenna_x_m > 0.5,
+        "healthy-preview external-antenna GNSS position should directly pull antenna x"
+    );
+    Require(
+        result.state.device_to_gnss_antenna_y_m < -0.2,
+        "healthy-preview external-antenna GNSS position should directly pull antenna y"
+    );
+    Require(
+        std::abs(
+            result.debug.gnss_position.correction_dx[VehicleEskf3D::kDeviceToGnssAntennaX]
+        ) > 1e-3,
+        "healthy-preview external-antenna GNSS position dx should contain antenna x correction"
+    );
+    Require(
+        std::abs(
+            result.debug.gnss_position.correction_dx[VehicleEskf3D::kDeviceToGnssAntennaY]
+        ) > 1e-3,
+        "healthy-preview external-antenna GNSS position dx should contain antenna y correction"
+    );
+}
+
+void TestGnssPositionExternalAntennaKeepsAntennaXyFrozenWhenPreviewUnhealthy() {
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_gnss_position_external_antenna_measurement = true;
+    config.enable_device_to_gnss_antenna_xy_state = true;
+    config.enable_gnss_position_external_antenna_xy_state_update = true;
+    config.gnss_position_external_antenna_xy_state_min_consecutive_fixes = 1;
+    config.gnss_position_nis_gate = 100.0;
+    config.gnss_course_update_speed_mps = 5.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{5.0, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.device_to_gnss_antenna_x_m = 1.2;
+    state.device_to_gnss_antenna_y_m = -0.7;
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-6;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kPosN) = 100.0;
+    covariance(
+        VehicleEskf3D::kDeviceToGnssAntennaX,
+        VehicleEskf3D::kDeviceToGnssAntennaX
+    ) = 1.0;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kDeviceToGnssAntennaX) = 2.0;
+    covariance(VehicleEskf3D::kDeviceToGnssAntennaX, VehicleEskf3D::kPosN) = 2.0;
+    filter.SetCovariance(covariance);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = false;
+    gnss.position_ned_m = Vector3{15.0, 19.3, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 10;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "preview-unhealthy external-antenna GNSS position should still be accepted"
+    );
+    Require(
+        std::abs(result.state.device_to_gnss_antenna_x_m - state.device_to_gnss_antenna_x_m) < 1e-9,
+        "preview-unhealthy external-antenna GNSS position should keep antenna x frozen"
+    );
+    Require(
+        std::abs(result.state.device_to_gnss_antenna_y_m - state.device_to_gnss_antenna_y_m) < 1e-9,
+        "preview-unhealthy external-antenna GNSS position should keep antenna y frozen"
+    );
+    Require(
+        std::abs(
+            result.debug.gnss_position.correction_dx[VehicleEskf3D::kDeviceToGnssAntennaX]
+        ) < 1e-12,
+        "preview-unhealthy external-antenna GNSS position dx should not contain antenna x correction"
+    );
+}
+
+void TestGnssPositionVelocityUseVehicleReferenceSemantics() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_vehicle_reference_lever_arm_compensation = true;
+    config.enable_vehicle_reference_lever_arm_xy_state = true;
+    config.enable_gnss_position_vehicle_reference_measurement = true;
+    config.enable_gnss_velocity_vehicle_reference_measurement = true;
+    config.gnss_course_update_speed_mps = 100.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.5, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.lever_arm_x_m = 1.0;
+    state.lever_arm_y_m = 2.0;
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{9.0, 18.0, 0.0};
+    gnss.velocity_ned_mps = Vector3{11.0, 0.0, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 12;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "vehicle-reference GNSS position should be accepted in semantics smoke test"
+    );
+    Require(
+        result.debug.gnss_velocity.accepted,
+        "vehicle-reference GNSS velocity should be accepted in semantics smoke test"
+    );
+    Require(
+        VectorNorm(result.debug.gnss_position.innovation) < 1e-9,
+        "vehicle-reference GNSS position innovation should stay near zero when measurement matches vehicle reference"
+    );
+    Require(
+        VectorNorm(result.debug.gnss_velocity.innovation) < 1e-9,
+        "vehicle-reference GNSS velocity innovation should stay near zero when measurement matches vehicle reference"
+    );
+    Require(
+        std::abs(result.debug.gnss_position.predicted.x - 9.0) < 1e-9 &&
+            std::abs(result.debug.gnss_position.predicted.y - 18.0) < 1e-9,
+        "vehicle-reference GNSS position predicted value should use vehicle-reference state"
+    );
+    Require(
+        std::abs(result.debug.gnss_velocity.predicted.x - 11.0) < 1e-9 &&
+            std::abs(result.debug.gnss_velocity.predicted.y) < 1e-9,
+        "vehicle-reference GNSS velocity predicted value should use vehicle-reference velocity"
+    );
+}
+
+void TestGnssVehicleReferencePositionVelocityCanDriveLeverArmXy() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::LocalGnssMeasurement;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = false;
+    config.enable_tilt_leveling = false;
+    config.enable_static_tilt_update = false;
+    config.enable_gnss_recovery_warmup = false;
+    config.enable_gnss_reacquisition = false;
+    config.enable_vehicle_reference_lever_arm_compensation = true;
+    config.enable_vehicle_reference_lever_arm_xy_state = true;
+    config.enable_gnss_position_vehicle_reference_measurement = true;
+    config.enable_gnss_velocity_vehicle_reference_measurement = true;
+    config.gnss_position_std_m = 0.1;
+    config.gnss_velocity_std_mps = 0.1;
+    config.gnss_position_nis_gate = 100.0;
+    config.gnss_velocity_nis_gate = 100.0;
+    config.gnss_course_update_speed_mps = 100.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 1000;
+    state.position_ned_m = Vector3{10.0, 20.0, 0.0};
+    state.velocity_ned_mps = Vector3{10.0, 0.0, 0.0};
+    state.q_nb = QuaternionFromRollPitchYaw(0.0, 0.0, 0.0);
+    state.lever_arm_x_m = 0.0;
+    state.lever_arm_y_m = 0.0;
+    filter.Initialize(state);
+
+    VehicleEskf3D::ErrorMatrix covariance =
+        VehicleEskf3D::ErrorMatrix::Identity() * 1e-9;
+    covariance(VehicleEskf3D::kPosN, VehicleEskf3D::kPosN) = 0.5;
+    covariance(VehicleEskf3D::kPosE, VehicleEskf3D::kPosE) = 0.5;
+    covariance(VehicleEskf3D::kVelN, VehicleEskf3D::kVelN) = 0.5;
+    covariance(VehicleEskf3D::kVelE, VehicleEskf3D::kVelE) = 0.5;
+    covariance(VehicleEskf3D::kThetaZ, VehicleEskf3D::kThetaZ) = 1e-6;
+    covariance(VehicleEskf3D::kLeverArmX, VehicleEskf3D::kLeverArmX) = 4.0;
+    covariance(VehicleEskf3D::kLeverArmY, VehicleEskf3D::kLeverArmY) = 4.0;
+    filter.SetCovariance(covariance);
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.5};
+    imu.accel_mps2 = Vector3{0.0, 0.0, 0.0};
+    filter.Predict(imu);
+
+    LocalGnssMeasurement gnss{};
+    gnss.timestamp_ms = 1001;
+    gnss.useful = true;
+    gnss.has_position = true;
+    gnss.has_velocity = true;
+    gnss.position_ned_m = Vector3{8.8, 20.7, 0.0};
+    gnss.velocity_ned_mps = Vector3{9.65, -0.6, 0.0};
+    gnss.hdop = 1.0;
+    gnss.satellites_used = 12;
+
+    const auto result = filter.UpdateGnssPosition(gnss);
+
+    Require(
+        result.debug.gnss_position.accepted,
+        "vehicle-reference lever-arm smoke test should accept GNSS position"
+    );
+    Require(
+        result.debug.gnss_velocity.accepted,
+        "vehicle-reference lever-arm smoke test should accept GNSS velocity"
+    );
+    Require(
+        result.state.lever_arm_x_m > 0.5,
+        "vehicle-reference GNSS updates should directly push lever-arm x toward the reference geometry"
+    );
+    Require(
+        result.state.lever_arm_y_m < -0.2,
+        "vehicle-reference GNSS updates should directly push lever-arm y toward the reference geometry"
+    );
+    Require(
+        std::abs(result.debug.gnss_position.correction_dx[VehicleEskf3D::kLeverArmX]) > 1e-3,
+        "vehicle-reference GNSS position dx should include direct lever-arm x correction"
+    );
+    Require(
+        std::abs(result.debug.gnss_velocity.correction_dx[VehicleEskf3D::kLeverArmY]) > 1e-3,
+        "vehicle-reference GNSS velocity dx should include direct lever-arm y correction"
+    );
+}
+
 void TestDefaultWheelSanityThresholdAllowsHighwaySpeed() {
     using ins_fusion::core::WheelSpeedSample;
     using ins_fusion::nav::VehicleEskf3D;
@@ -3175,6 +4453,7 @@ int main() {
         TestGnssRejectedPositionCourseGatePrefersResetOverCourseAttempt();
         TestGnssRejectedPositionHandlingDecisionBundlesResetAndCoursePriority();
         TestGnssPositionAlignmentAssistDecisionSelectsExpectedMode();
+        TestGnssPositionPreviewSupervisorDecisionSharesCommonPreviewBundle();
         TestGnssReacquisitionDecisionTriggersAfterRejectAndCandidateThresholds();
         TestGnssRecoverySoftStartHoldsVelocityAndCourse();
         TestGnssRecoverySoftStartReleasesVelocityAndCourseForLowPositionNis();
@@ -3191,6 +4470,20 @@ int main() {
         TestNhcMotionGateSkipsHighTurnConstraint();
         TestNhcOutageAwareInitialHoldSkipsEarlyOutage();
         TestWheelLeverArmCompensationUsesVehicleReferenceForwardSpeed();
+        TestNhcLeverArmXStateCompensatesVehicleReferenceLateralVelocity();
+        TestLeverArmXyStateDoesNotMoveUnderStraightLineUnobservableUpdates();
+        TestLeverArmXyStateRequiresConsistentGnssVelocityWhenGnssOnline();
+        TestGnssPositionVelocityKeepDevicePointSemantics();
+        TestGnssPositionVelocityDoNotDriveLeverArmXyUnderDevicePointSemantics();
+        TestGnssPositionVelocityUseExternalAntennaSemantics();
+        TestGnssPositionVelocityDoNotDriveLeverArmXyUnderExternalAntennaSemantics();
+        TestGnssVelocityExternalAntennaCanDriveAntennaXyState();
+        TestGnssVelocityExternalAntennaKeepsAntennaXyFrozenUnderLowYawExcitation();
+        TestGnssPositionExternalAntennaDoesNotDriveAntennaXyState();
+        TestGnssPositionExternalAntennaCanDriveAntennaXyStateWhenPreviewHealthy();
+        TestGnssPositionExternalAntennaKeepsAntennaXyFrozenWhenPreviewUnhealthy();
+        TestGnssPositionVelocityUseVehicleReferenceSemantics();
+        TestGnssVehicleReferencePositionVelocityCanDriveLeverArmXy();
         TestDefaultWheelSanityThresholdAllowsHighwaySpeed();
         TestNhcDoesNotDriveTiltInYawOnlyTiltHoldMode();
         TestGnssCourseYawMountStateUpdateDoesNotPullVelocity();

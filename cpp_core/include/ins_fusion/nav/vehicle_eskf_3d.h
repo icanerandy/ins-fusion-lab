@@ -130,6 +130,18 @@ struct VehicleEskf3DConfig {
     // - 后面也方便继续做离线扫参
     bool enable_vehicle_reference_lever_arm_compensation{true};
 
+    // 是否启用 lever-arm x/y 显式慢状态，默认 false。
+    //
+    // 19A 第一版只做得很克制：
+    // 1. 只把 x/y 两个平面偏移升级成状态
+    // 2. 只接到 wheel / NHC 这两条车辆约束量测链
+    // 3. GNSS / static / tilt 不允许通过协方差侧门去偷改它们
+    //
+    // 大白话：
+    // - 先只学“前后偏多少、左右偏多少”
+    // - 先别一上来把 z 和 GNSS 全卷进来
+    bool enable_vehicle_reference_lever_arm_xy_state{false};
+
     // 车辆约束参考点到 IMU/设备点的前向偏移，单位 m，默认 0。
     // 正值表示 IMU 在车辆参考点前方。
     double vehicle_ref_to_imu_x_m{0.0};
@@ -141,6 +153,122 @@ struct VehicleEskf3DConfig {
     // 车辆约束参考点到 IMU/设备点的下向偏移，单位 m，默认 0。
     // 正值表示 IMU 在车辆参考点下方。
     double vehicle_ref_to_imu_z_m{0.0};
+
+    // 设备点 / IMU 点到 GNSS 外部天线点的前向偏移，单位 m，默认 0。
+    // 正值表示 GNSS 天线在设备点前方。
+    double device_to_gnss_antenna_x_m{0.0};
+
+    // 设备点 / IMU 点到 GNSS 外部天线点的右向偏移，单位 m，默认 0。
+    // 正值表示 GNSS 天线在设备点右侧。
+    double device_to_gnss_antenna_y_m{0.0};
+
+    // 设备点 / IMU 点到 GNSS 外部天线点的下向偏移，单位 m，默认 0。
+    // 正值表示 GNSS 天线在设备点下方。
+    double device_to_gnss_antenna_z_m{0.0};
+
+    // 是否启用 device->GNSS antenna x/y 显式慢状态，默认 false。
+    //
+    // 当前这一版比 vehicle_ref->device 那条更克制：
+    // 1. 只做 external antenna 语义下的 GNSS position/velocity 几何
+    // 2. 只先让 GNSS velocity 直接收这两个状态
+    // 3. GNSS position / wheel / NHC / static / tilt 先都保护住，避免吸收别的误差
+    //
+    // 大白话：
+    // - 先只学“天线相对 IMU 前后/左右差了多少”
+    // - 但只让最像它本职工作的那条量测，也就是转弯时的 GNSS 速度，来慢慢收
+    bool enable_device_to_gnss_antenna_xy_state{false};
+
+    // device->GNSS antenna x/y 状态的可观测性激励门限，默认 0.03 rad/s。
+    //
+    // 这里当前只看车辆最关键的 z 轴转弯激励：
+    // - 不转弯或几乎直行时，GNSS velocity 对平面天线杆臂基本看不清
+    // - 这时宁可先冻结，也别让它吸收别的误差
+    double device_to_gnss_antenna_xy_state_min_observable_yaw_rate_radps{0.03};
+
+    // GNSS 重捕获 reset 时是否保留 device->GNSS antenna x/y 状态，默认 true。
+    //
+    // 这两个量代表设备和天线的安装几何，是慢变量；
+    // 一次 GNSS 恢复不应该把它们清空。
+    bool preserve_device_to_gnss_antenna_xy_state_on_gnss_reacquire_reset{true};
+
+    // 是否允许 external antenna 语义下的 GNSS position 直接更新 antenna x/y，默认 false。
+    //
+    // 这一项在数学上是合法的：
+    //   p_ant = p_dev + C_nb * r_dev_to_ant
+    //
+    // 也就是说，只要 GNSS position 量的是“天线点位置”，
+    // 它确实对 device->antenna 杆臂有直接 Jacobian。
+    //
+    // 但工程上它比 GNSS velocity 更危险：
+    // - 位置误差、姿态误差、杆臂误差很容易互相背锅
+    // - 所以默认先关掉
+    // - 只有在 preview bundle 体检也过关时，才让它开正门
+    //
+    // 大白话：
+    // - 这条门本来就存在
+    // - 但它很容易把“绝对位置没对齐”误当成“天线装偏了”
+    // - 所以要比 velocity 那条门更谨慎
+    bool enable_gnss_position_external_antenna_xy_state_update{false};
+
+    // external antenna position 允许直接更新 antenna x/y 所需的最少连续稳定 GNSS fix 数，默认 3。
+    int gnss_position_external_antenna_xy_state_min_consecutive_fixes{3};
+
+    // external antenna position 允许直接更新 antenna x/y 的最大 HDOP，默认 1.5。
+    double gnss_position_external_antenna_xy_state_max_hdop{1.5};
+
+    // external antenna position 允许直接更新 antenna x/y 的最少卫星数，默认 8。
+    int gnss_position_external_antenna_xy_state_min_satellites{8};
+
+    // external antenna position 允许直接更新 antenna x/y 的最小车速，默认 5 m/s。
+    //
+    // 这里不是 position 本身需要速度，
+    // 而是我们希望先用 velocity / course preview 证明“这帧整体 GNSS 几何是顺的”。
+    double gnss_position_external_antenna_xy_state_min_speed_mps{5.0};
+
+    // external antenna position 允许直接更新 antenna x/y 时，velocity preview 的最大 NIS，默认 1.5。
+    double gnss_position_external_antenna_xy_state_max_velocity_nis_preview{1.5};
+
+    // external antenna position 允许直接更新 antenna x/y 时，course preview 的最大 NIS，默认 1.5。
+    double gnss_position_external_antenna_xy_state_max_course_nis_preview{1.5};
+
+    // lever-arm x/y 状态的可观测性激励门限，默认 0.03 rad/s。
+    //
+    // 19A 当前只打算在“确实有转弯激励”的时候让 wheel / NHC 去收它。
+    // 如果基本直行、yaw rate 接近 0，
+    // 那就先把 lever-arm x/y 状态在这次量测里保护住，避免它们吸收别的误差。
+    double vehicle_reference_lever_arm_xy_state_min_observable_yaw_rate_radps{0.03};
+
+    // GNSS 重捕获 reset 时是否保留 lever-arm x/y 状态，默认 true。
+    //
+    // 这两个量代表设备安装几何，是慢变量；
+    // 一帧 GNSS 恢复不应该把它们也一起忘掉。
+    bool preserve_vehicle_reference_lever_arm_xy_state_on_gnss_reacquire_reset{true};
+
+    // GNSS 在线时，是否要求最近一次 GNSS velocity 也通过一致性检查，
+    // lever-arm x/y 状态才允许继续由 wheel / NHC 更新，默认 true。
+    //
+    // 当前状态定义里，GNSS velocity 和 nominal velocity 都是“设备点速度”，
+    // 因此它对 lever-arm x/y 没有直接 Jacobian，不能硬接成一条伪量测。
+    //
+    // 但它仍然可以承担一个很重要的工程职责：
+    // - 当 GNSS 在线时，帮我们判断“当前设备点速度链是不是大体靠谱”
+    // - 只有它自己也说得通时，才允许 wheel / NHC 继续慢慢收安装几何
+    //
+    // 大白话：
+    // - GNSS velocity 先不直接改 lever-arm
+    // - 但它可以先决定“lever-arm 现在该不该继续说话”
+    bool enable_vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_gate{true};
+
+    // GNSS velocity 一致性门限，默认 NIS <= 4。
+    // 比正式 velocity update 的总门限更严一点，目的是把它用作“可放心放行 lever-arm”的体检分数。
+    double vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_nis{4.0};
+
+    // 最近一次 GNSS velocity 一致性结论允许保持多久，默认 1 s。
+    //
+    // 大白话：
+    // - 我们允许 lever-arm 在短时间内继续沿用最近一次 GNSS velocity 的体检结果
+    // - 但不希望拿很久之前的一次“看起来还行”去长期放行
+    double vehicle_reference_lever_arm_xy_state_gnss_velocity_consistency_max_age_s{1.0};
 
     // 是否启用完整 3D nominal 姿态框架，默认 false。
     // 当前真实日志已经表明：在 IMU 到车体系安装关系还没明确定义前，
@@ -333,6 +461,20 @@ struct VehicleEskf3DConfig {
         1.5 * 3.14159265358979323846 / 180.0
     };
 
+    // lever-arm x/y 初始标准差，默认 0.50 m。
+    //
+    // 这表示：
+    // - 我们通常会有一个大概的安装位置猜测
+    // - 但也承认手机/平板支架位置并不精确
+    double initial_lever_arm_xy_std_m{0.50};
+
+    // device->GNSS antenna x/y 初始标准差，默认 0.50 m。
+    //
+    // 含义和上面类似：
+    // - 往往知道天线大概装在哪
+    // - 但不一定有很精确的尺量值
+    double initial_device_to_gnss_antenna_xy_std_m{0.50};
+
     // 离散传播过程噪声标准差。
     // 它们控制“在没有量测时，滤波器愿意让哪些状态随时间变得更不确定”。
 
@@ -374,6 +516,16 @@ struct VehicleEskf3DConfig {
     double process_yaw_mount_residual_std_rad{
         0.02 * 3.14159265358979323846 / 180.0
     };
+
+    // lever-arm x/y 随机游走，默认 0.005 m / sqrt(s)。
+    //
+    // 它的职责不是去追动态变化，而是允许慢慢把安装几何往更一致的位置收。
+    double process_lever_arm_xy_std_m{0.005};
+
+    // device->GNSS antenna x/y 随机游走，默认 0.005 m / sqrt(s)。
+    //
+    // 这两个量同样是安装慢变量，不希望它们跳得太快。
+    double process_device_to_gnss_antenna_xy_std_m{0.005};
 
     // 第一版量测噪声标准差。
     // 原则是：先按“autonomous GNSS + 低成本 MEMS + 车载轮速”保守建模。
@@ -657,6 +809,56 @@ struct VehicleEskf3DConfig {
     // 但对当前短时 GNSS outage 目标更合适：
     // 宁可少介入，也不要在转弯里把 yaw 推错。
     double nhc_motion_gate_max_lateral_accel_mps2{0.3};
+
+    // 是否把 GNSS position 显式解释成“车辆参考点位置”，默认 false。
+    //
+    // 默认主线里，GNSS position 仍按设备点解释：
+    // - 手机/平板上的 GNSS 点，直接对设备点 nominal position 做更新
+    //
+    // 打开这个开关后，bundle 会切成：
+    // - z_pos 量的是车辆参考点
+    // - h_pos(x) 也改成车辆参考点预测
+    // - 这时 lever-arm x/y 才可能在数学上被 GNSS position 直接观到
+    //
+    // 大白话：
+    // - 以前是“GNSS 看手机在哪”
+    // - 打开后变成“GNSS 看车体参考点在哪”
+    bool enable_gnss_position_vehicle_reference_measurement{false};
+
+    // 是否把 GNSS position 显式解释成“外部天线点位置”，默认 false。
+    //
+    // 这条语义优先级高于 vehicle-reference 版本：
+    // - 一旦开启，位置量测模型直接预测 GNSS 天线点
+    // - raw GNSS position 也按“天线点位置”来解释
+    // - 再通过固定天线杆臂换算回设备点 nominal
+    //
+    // 大白话：
+    // - GNSS 看的是天线在哪
+    // - 不是设备点，也不是车辆参考点
+    bool enable_gnss_position_external_antenna_measurement{false};
+
+    // 是否把 GNSS velocity 显式解释成“车辆参考点速度”，默认 false。
+    //
+    // 默认主线里，GNSS velocity 仍按设备点速度解释。
+    // 打开后，bundle 会用车辆参考点速度做预测和 Jacobian，
+    // 因此 lever-arm x/y 与 gyro bias 才会通过这条速度量测得到合法观测。
+    //
+    // 大白话：
+    // - 默认是“GNSS 看设备点速度”
+    // - 打开后是“GNSS 看车辆参考点速度”
+    bool enable_gnss_velocity_vehicle_reference_measurement{false};
+
+    // 是否把 GNSS velocity 显式解释成“外部天线点速度”，默认 false。
+    //
+    // 一旦开启，速度量测模型会显式加入：
+    //   v_ant = v_dev + omega x r_dev_to_ant
+    //
+    // 这条语义同样优先于 vehicle-reference 版本。
+    //
+    // 大白话：
+    // - 天线离设备点有距离时，转弯里天线点会多出一截刚体速度
+    // - 这里就是把这截速度正式建进 GNSS velocity 模型
+    bool enable_gnss_velocity_external_antenna_measurement{false};
 
     // 是否在“GNSS 仍然有效”时，把 NHC 的横向约束额外放松，默认 true。
     //
@@ -1004,6 +1206,17 @@ struct VehicleEskf3DConfig {
     // 相当于允许 20% 的尺度变化，先防止滤波数值发散到物理上明显不合理的区域。
     double min_odo_scale{0.8};
     double max_odo_scale{1.2};
+
+    // lever-arm x/y 状态的绝对限幅，默认 5 m。
+    //
+    // 这不是说真实安装一定不会超过 5 m，
+    // 而是当前 19A 的保险丝：不让它被异常量测拉到明显离谱的范围。
+    double max_abs_lever_arm_xy_m{5.0};
+
+    // device->GNSS antenna x/y 状态的绝对限幅，默认 5 m。
+    //
+    // 这里同样是保险丝，不希望它在早期试验阶段被异常帧拉飞。
+    double max_abs_device_to_gnss_antenna_xy_m{5.0};
 };
 
 class VehicleEskf3D {
@@ -1021,7 +1234,11 @@ public:
     //   dbg_x, dbg_y, dbg_z,
     //   dba_x, dba_y, dba_z,
     //   ds_odo,
-    //   d_yaw_mount ]
+    //   d_yaw_mount,
+    //   d_lever_arm_x,
+    //   d_lever_arm_y,
+    //   d_device_to_gnss_antenna_x,
+    //   d_device_to_gnss_antenna_y ]
     //
     // 这一版已经升级为完整 3D 姿态误差 + 三轴 gyro bias + 三轴 accel bias。
     // 这样做的直接收益是：
@@ -1046,6 +1263,10 @@ public:
         kBiasAz = 14,
         kOdoScale = 15,
         kYawMountResidual = 16,
+        kLeverArmX = 17,
+        kLeverArmY = 18,
+        kDeviceToGnssAntennaX = 19,
+        kDeviceToGnssAntennaY = 20,
     };
 
     explicit VehicleEskf3D(VehicleEskf3DConfig config = {});
@@ -1085,6 +1306,8 @@ public:
     [[nodiscard]] const VehicleEskf3DConfig& config() const;
     [[nodiscard]] bool initialized() const;
     [[nodiscard]] double current_forward_speed_mps() const;
+    [[nodiscard]] core::Vector3 current_vehicle_reference_position_ned_m() const;
+    [[nodiscard]] core::Vector3 current_vehicle_reference_velocity_ned_mps() const;
     [[nodiscard]] const ErrorMatrix& covariance() const;
 
 private:
@@ -1113,6 +1336,65 @@ private:
         double nhc_vertical_noise_scale{1.0};
     };
 
+    enum class GnssMeasurementReferencePoint : int {
+        kDevicePoint = 0,
+        kVehicleReferencePoint = 1,
+        kExternalAntennaPoint = 2,
+    };
+
+    struct GnssMeasurementModelBundle {
+        GnssMeasurementReferencePoint position_reference_point{
+            GnssMeasurementReferencePoint::kDevicePoint
+        };
+        GnssMeasurementReferencePoint velocity_reference_point{
+            GnssMeasurementReferencePoint::kDevicePoint
+        };
+        Eigen::Vector3d measured_raw_position_ned_m{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d measured_raw_velocity_ned_mps{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d measured_device_point_position_ned_m{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d measured_device_point_velocity_ned_mps{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d measured_external_antenna_position_ned_m{
+            Eigen::Vector3d::Zero()
+        };
+        Eigen::Vector3d measured_external_antenna_velocity_ned_mps{
+            Eigen::Vector3d::Zero()
+        };
+        Eigen::Vector3d projected_vehicle_reference_position_ned_m{
+            Eigen::Vector3d::Zero()
+        };
+        Eigen::Vector3d projected_vehicle_reference_velocity_ned_mps{
+            Eigen::Vector3d::Zero()
+        };
+        Eigen::Vector3d predicted_device_point_position_ned_m{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d predicted_device_point_velocity_ned_mps{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d predicted_external_antenna_position_ned_m{
+            Eigen::Vector3d::Zero()
+        };
+        Eigen::Vector3d predicted_external_antenna_velocity_ned_mps{
+            Eigen::Vector3d::Zero()
+        };
+        Eigen::Vector3d predicted_vehicle_reference_position_ned_m{
+            Eigen::Vector3d::Zero()
+        };
+        Eigen::Vector3d predicted_vehicle_reference_velocity_ned_mps{
+            Eigen::Vector3d::Zero()
+        };
+        Eigen::Vector3d predicted_gnss_position_ned_m{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d predicted_gnss_velocity_ned_mps{Eigen::Vector3d::Zero()};
+        Eigen::Matrix<double, 3, kErrorStateDim> H_pos =
+            Eigen::Matrix<double, 3, kErrorStateDim>::Zero();
+        Eigen::Matrix<double, 3, kErrorStateDim> H_vel =
+            Eigen::Matrix<double, 3, kErrorStateDim>::Zero();
+        Eigen::Matrix<double, 3, 2> lever_arm_xy_position_jacobian_ned =
+            Eigen::Matrix<double, 3, 2>::Zero();
+        Eigen::Matrix<double, 3, 2> lever_arm_xy_velocity_jacobian_ned =
+            Eigen::Matrix<double, 3, 2>::Zero();
+        bool position_directly_observes_lever_arm_xy{false};
+        bool velocity_directly_observes_lever_arm_xy{false};
+        bool position_directly_observes_device_to_gnss_antenna_xy{false};
+        bool velocity_directly_observes_device_to_gnss_antenna_xy{false};
+    };
+
     enum class GnssOutageYawPrelockMode : int {
         kNone = 0,
         kHardLock = 1,
@@ -1120,7 +1402,7 @@ private:
     };
 
     void ResetCovariance();
-    void ResetCovariancePreserveYawMountResidual();
+    void ResetCovariancePreserveCalibrationStates();
     void PropagateCovariance(double dt_s);
     void ApplyErrorCorrection(const ErrorVector& dx);
     void ResetGnssHealthyCourseReferenceState();
@@ -1133,6 +1415,34 @@ private:
     GnssOutageYawPrelockMode ApplyGnssOutageEntryYawPrelock(std::int64_t timestamp_ms);
     [[nodiscard]] double PredictedGnssCourseMeasurementRad() const;
     [[nodiscard]] double AdjustedGnssCourseReference(double raw_course_rad) const;
+    [[nodiscard]] GnssMeasurementReferencePoint GnssPositionMeasurementReferencePoint() const;
+    [[nodiscard]] GnssMeasurementReferencePoint GnssVelocityMeasurementReferencePoint() const;
+    [[nodiscard]] Eigen::Vector3d MeasuredDevicePointPositionFromGnssMeasurementNedM(
+        const core::LocalGnssMeasurement& gnss
+    ) const;
+    [[nodiscard]] Eigen::Vector3d MeasuredDevicePointVelocityFromGnssMeasurementNedMps(
+        const core::LocalGnssMeasurement& gnss
+    ) const;
+    [[nodiscard]] Eigen::Vector3d PredictedDevicePointPositionNedM() const;
+    [[nodiscard]] Eigen::Vector3d PredictedDevicePointVelocityNedMps() const;
+    [[nodiscard]] Eigen::Vector3d CurrentDeviceToGnssAntennaLeverArmM() const;
+    [[nodiscard]] Eigen::Vector3d ExternalAntennaPositionFromDevicePointNed(
+        const Eigen::Vector3d& position_ned_at_device_m
+    ) const;
+    [[nodiscard]] Eigen::Vector3d ExternalAntennaVelocityFromDevicePointNed(
+        const Eigen::Vector3d& velocity_ned_at_device_mps
+    ) const;
+    [[nodiscard]] Eigen::Vector3d VehicleReferencePositionFromImuPointNed(
+        const Eigen::Vector3d& position_ned_at_imu_m
+    ) const;
+    [[nodiscard]] Eigen::Vector3d VehicleReferenceVelocityFromImuPointNed(
+        const Eigen::Vector3d& velocity_ned_at_imu_mps
+    ) const;
+    [[nodiscard]] Eigen::Vector3d PredictedVehicleReferencePositionNedM() const;
+    [[nodiscard]] Eigen::Vector3d PredictedVehicleReferenceVelocityNedMps() const;
+    [[nodiscard]] GnssMeasurementModelBundle BuildGnssMeasurementModelBundle(
+        const core::LocalGnssMeasurement& gnss
+    ) const;
     void UpdateGnssHealthyCourseReference(
         std::int64_t timestamp_ms,
         double course_rad,
@@ -1152,7 +1462,28 @@ private:
         const Eigen::Vector3d& body_velocity_at_imu_mps,
         const Eigen::Vector3d& body_angular_rate_radps
     ) const;
+    [[nodiscard]] Eigen::Vector3d CurrentVehicleReferenceLeverArmM() const;
     [[nodiscard]] Eigen::Matrix3d LeverArmBiasJacobian() const;
+    [[nodiscard]] Eigen::Matrix<double, 3, 2> LeverArmStateJacobian(
+        const Eigen::Vector3d& body_angular_rate_radps
+    ) const;
+    struct LeverArmXyStateProtectionDecision {
+        bool protect{false};
+        bool low_yaw_excitation{false};
+        bool gnss_velocity_consistency_missing{false};
+        bool gnss_velocity_consistency_failed{false};
+        double gnss_velocity_nis{0.0};
+        double gnss_velocity_age_s{0.0};
+    };
+    [[nodiscard]] LeverArmXyStateProtectionDecision EvaluateLeverArmXyStateProtectionDecision(
+        std::int64_t timestamp_ms,
+        const Eigen::Vector3d& body_angular_rate_radps
+    ) const;
+    void UpdateLeverArmXyStateGnssVelocityConsistency(
+        std::int64_t timestamp_ms,
+        bool consistency_ok,
+        double nis
+    );
     [[nodiscard]] MotionContext BuildMotionContext(
         std::int64_t timestamp_ms,
         const core::ImuSample& imu_body_sample,
@@ -1182,7 +1513,12 @@ private:
     VehicleEskf3DConfig config_{};
     core::NominalState3D state_{};
     Eigen::Matrix3d imu_to_vehicle_rotation_{Eigen::Matrix3d::Identity()};
+    // 这里保留配置里的固定基值；如果 19A lever-arm x/y 状态开启，
+    // 当前有效 x/y 由状态提供，z 仍沿用这个固定配置值。
     Eigen::Vector3d vehicle_ref_to_imu_lever_arm_m_{Eigen::Vector3d::Zero()};
+    // GNSS 外部天线点相对设备点的固定基值。
+    // 如果 antenna x/y 状态开启，当前有效 x/y 由状态提供，z 仍沿用这个固定配置值。
+    Eigen::Vector3d device_to_gnss_antenna_lever_arm_m_{Eigen::Vector3d::Zero()};
     Eigen::Vector3d last_body_angular_rate_radps_{Eigen::Vector3d::Zero()};
     double body_forward_speed_mps_{0.0};
     double body_lateral_speed_mps_{0.0};
@@ -1201,13 +1537,16 @@ private:
     bool gnss_course_yaw_reference_feedback_active_{false};
     double gnss_course_yaw_reference_feedback_rad_{0.0};
     bool gnss_outage_active_{false};
+    bool last_gnss_velocity_consistency_ok_for_lever_arm_xy_state_{false};
     std::int64_t last_gnss_healthy_course_timestamp_ms_{0};
+    std::int64_t last_gnss_velocity_consistency_timestamp_ms_{0};
     std::int64_t gnss_outage_start_timestamp_ms_{0};
     std::int64_t last_effective_gnss_timestamp_ms_{0};
     std::int64_t last_wheel_update_timestamp_ms_{0};
     std::int64_t last_nhc_attempt_timestamp_ms_{0};
     std::int64_t last_body_motion_timestamp_ms_{0};
     double last_body_lateral_accel_mps2_{0.0};
+    double last_gnss_velocity_consistency_nis_{0.0};
 };
 
 }  // namespace ins_fusion::nav
