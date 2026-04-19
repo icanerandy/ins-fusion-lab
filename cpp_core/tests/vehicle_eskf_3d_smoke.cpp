@@ -245,6 +245,78 @@ void TestStaticTiltUpdateHonorsMinUpdateInterval() {
     );
 }
 
+void TestStaticTiltUpdateHonorsMinStaticDuration() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    VehicleEskf3DConfig config{};
+    config.enable_full_3d_nominal_attitude = true;
+    config.enable_static_tilt_update = true;
+    config.enable_static_tilt_hard_reset = false;
+    config.enable_tilt_leveling = false;
+    config.static_tilt_std_rad = 2.5 * kPi / 180.0;
+    config.static_tilt_min_update_interval_s = 0.0;
+    config.static_tilt_min_static_duration_s = 2.0;
+
+    VehicleEskf3D filter{config};
+
+    NominalState3D state{};
+    state.initialized = true;
+    state.timestamp_ms = 0;
+    state.q_nb = QuaternionFromRollPitchYaw(
+        8.0 * kPi / 180.0,
+        -5.0 * kPi / 180.0,
+        10.0 * kPi / 180.0
+    );
+    filter.Initialize(state);
+
+    ImuSample imu{};
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.0};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -config.gravity_mps2};
+
+    WheelSpeedSample wheel{};
+    wheel.valid = true;
+    wheel.speed_mps = 0.0;
+
+    imu.timestamp_ms = 1000;
+    wheel.timestamp_ms = 1000;
+    const auto first_result = filter.UpdateStaticConstraint(imu, wheel);
+    Require(
+        !first_result.debug.static_tilt.attempted,
+        "static tilt update should wait until static dwell time is satisfied"
+    );
+    Require(
+        first_result.note.find("skip static tilt update: waiting for static dwell time") !=
+            std::string::npos,
+        "first static update should explain that static tilt is waiting for dwell time"
+    );
+
+    imu.timestamp_ms = 2500;
+    wheel.timestamp_ms = 2500;
+    const auto second_result = filter.UpdateStaticConstraint(imu, wheel);
+    Require(
+        !second_result.debug.static_tilt.attempted,
+        "static tilt update should still wait before dwell time elapses"
+    );
+
+    imu.timestamp_ms = 3200;
+    wheel.timestamp_ms = 3200;
+    const auto third_result = filter.UpdateStaticConstraint(imu, wheel);
+    Require(
+        third_result.debug.static_tilt.attempted,
+        "static tilt update should start after static dwell time elapses"
+    );
+    Require(
+        third_result.debug.static_tilt.accepted,
+        "static tilt update should be accepted after static dwell time elapses"
+    );
+}
+
 void TestStaticTiltHardResetPreservesYaw() {
     using ins_fusion::core::ImuSample;
     using ins_fusion::core::NominalState3D;
@@ -3965,6 +4037,180 @@ void TestNhcDoesNotDriveTiltInYawOnlyTiltHoldMode() {
     );
 }
 
+void TestXyGyroTiltMeasurementAblationBlocksNhcTiltAndGyroBiasCorrection() {
+    using ins_fusion::core::ImuSample;
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    constexpr double initial_roll_rad = 5.0 * kPi / 180.0;
+    constexpr double initial_pitch_rad = -3.0 * kPi / 180.0;
+
+    const auto make_filter = [&](bool enable_measurement_correction) {
+        VehicleEskf3DConfig config{};
+        config.enable_full_3d_nominal_attitude = true;
+        config.enable_xy_gyro_tilt_propagation = true;
+        config.enable_xy_gyro_tilt_measurement_correction =
+            enable_measurement_correction;
+        config.enable_tilt_leveling = false;
+        config.enable_static_tilt_update = false;
+        config.enable_nhc_adaptive_noise = false;
+        config.enable_vehicle_reference_lever_arm_compensation = true;
+        config.vehicle_ref_to_imu_x_m = 1.0;
+
+        VehicleEskf3D filter{config};
+
+        NominalState3D state{};
+        state.initialized = true;
+        state.timestamp_ms = 0;
+        state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+        state.q_nb = QuaternionFromRollPitchYaw(initial_roll_rad, initial_pitch_rad, 0.0);
+        state.velocity_ned_mps = RotateBodyVelocityToNav(
+            state.q_nb,
+            Vector3{12.0, 0.08, 0.04}
+        );
+        filter.Initialize(state);
+
+        VehicleEskf3D::ErrorMatrix covariance =
+            VehicleEskf3D::ErrorMatrix::Identity() * 5e-2;
+        filter.SetCovariance(covariance);
+        return filter;
+    };
+
+    auto ablated_filter = make_filter(false);
+    auto full_feedback_filter = make_filter(true);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 12.0;
+
+    ImuSample imu{};
+    imu.timestamp_ms = 1000;
+    imu.valid = true;
+    imu.gyro_radps = Vector3{0.0, 0.0, 0.01};
+    imu.accel_mps2 = Vector3{0.0, 0.0, -9.81};
+
+    const auto ablated_result = ablated_filter.UpdateNhcConstraint(1000, wheel, imu);
+    const auto full_feedback_result = full_feedback_filter.UpdateNhcConstraint(1000, wheel, imu);
+
+    Require(ablated_result.debug.nhc_velocity.accepted, "ablated NHC update should be accepted");
+    Require(
+        full_feedback_result.debug.nhc_velocity.accepted,
+        "full-feedback NHC update should be accepted"
+    );
+
+    const double ablated_roll_rad = RollFromQuaternion(ablated_result.state.q_nb);
+    const double ablated_pitch_rad = PitchFromQuaternion(ablated_result.state.q_nb);
+    const double full_feedback_roll_rad = RollFromQuaternion(full_feedback_result.state.q_nb);
+    const double full_feedback_pitch_rad = PitchFromQuaternion(full_feedback_result.state.q_nb);
+
+    Require(
+        std::abs(ablated_roll_rad - initial_roll_rad) < 1e-9,
+        "ablation should keep NHC from directly changing roll in xy gyro tilt mode"
+    );
+    Require(
+        std::abs(ablated_pitch_rad - initial_pitch_rad) < 1e-9,
+        "ablation should keep NHC from directly changing pitch in xy gyro tilt mode"
+    );
+    Require(
+        std::abs(ablated_filter.state().gyro_bias_radps.y) < 1e-9,
+        "ablation should keep NHC from directly changing gyro bias y"
+    );
+    Require(
+        std::abs(full_feedback_pitch_rad - initial_pitch_rad) > 1e-5 ||
+            std::abs(full_feedback_filter.state().gyro_bias_radps.y) > 1e-5,
+        "without ablation the same NHC update should move pitch or gyro bias y"
+    );
+    Require(
+        ablated_result.note.find("ablation: hold xy tilt/bg_x/bg_y from NHC") !=
+            std::string::npos,
+        "ablated NHC note should explain that xy tilt/bg_x/bg_y measurement correction was held"
+    );
+}
+
+void TestXyGyroTiltMeasurementAblationBlocksWheelTiltAndGyroBiasCorrection() {
+    using ins_fusion::core::NominalState3D;
+    using ins_fusion::core::Vector3;
+    using ins_fusion::core::WheelSpeedSample;
+    using ins_fusion::nav::VehicleEskf3D;
+    using ins_fusion::nav::VehicleEskf3DConfig;
+
+    constexpr double initial_roll_rad = 4.0 * kPi / 180.0;
+    constexpr double initial_pitch_rad = -2.0 * kPi / 180.0;
+
+    const auto make_filter = [&](bool enable_measurement_correction) {
+        VehicleEskf3DConfig config{};
+        config.enable_full_3d_nominal_attitude = true;
+        config.enable_xy_gyro_tilt_propagation = true;
+        config.enable_xy_gyro_tilt_measurement_correction =
+            enable_measurement_correction;
+        config.enable_tilt_leveling = false;
+        config.enable_static_tilt_update = false;
+        config.enable_vehicle_reference_lever_arm_compensation = true;
+        config.vehicle_ref_to_imu_z_m = 1.0;
+
+        VehicleEskf3D filter{config};
+
+        NominalState3D state{};
+        state.initialized = true;
+        state.timestamp_ms = 0;
+        state.position_ned_m = Vector3{0.0, 0.0, 0.0};
+        state.q_nb = QuaternionFromRollPitchYaw(initial_roll_rad, initial_pitch_rad, 0.0);
+        state.velocity_ned_mps = RotateBodyVelocityToNav(
+            state.q_nb,
+            Vector3{12.0, 0.0, 0.5}
+        );
+        filter.Initialize(state);
+
+        VehicleEskf3D::ErrorMatrix covariance =
+            VehicleEskf3D::ErrorMatrix::Identity() * 5e-2;
+        filter.SetCovariance(covariance);
+        return filter;
+    };
+
+    auto ablated_filter = make_filter(false);
+    auto full_feedback_filter = make_filter(true);
+
+    WheelSpeedSample wheel{};
+    wheel.timestamp_ms = 1000;
+    wheel.valid = true;
+    wheel.speed_mps = 11.0;
+
+    const auto ablated_result = ablated_filter.UpdateWheelSpeed(wheel);
+    const auto full_feedback_result = full_feedback_filter.UpdateWheelSpeed(wheel);
+
+    Require(ablated_result.debug.wheel_speed.accepted, "ablated wheel update should be accepted");
+    Require(
+        full_feedback_result.debug.wheel_speed.accepted,
+        "full-feedback wheel update should be accepted"
+    );
+
+    const double ablated_pitch_rad = PitchFromQuaternion(ablated_result.state.q_nb);
+    const double full_feedback_pitch_rad = PitchFromQuaternion(full_feedback_result.state.q_nb);
+
+    Require(
+        std::abs(ablated_pitch_rad - initial_pitch_rad) < 1e-9,
+        "ablation should keep wheel from directly changing pitch in xy gyro tilt mode"
+    );
+    Require(
+        std::abs(ablated_filter.state().gyro_bias_radps.y) < 1e-9,
+        "ablation should keep wheel from directly changing gyro bias y"
+    );
+    Require(
+        std::abs(full_feedback_pitch_rad - initial_pitch_rad) > 1e-5 ||
+            std::abs(full_feedback_filter.state().gyro_bias_radps.y) > 1e-5,
+        "without ablation the same wheel update should move pitch or gyro bias y"
+    );
+    Require(
+        ablated_result.note.find("ablation: hold xy tilt/bg_x/bg_y from wheel") !=
+            std::string::npos,
+        "ablated wheel note should explain that xy tilt/bg_x/bg_y measurement correction was held"
+    );
+}
+
 void TestGnssCourseYawMountStateUpdateDoesNotPullVelocity() {
     using ins_fusion::core::ImuSample;
     using ins_fusion::core::LocalGnssMeasurement;
@@ -4504,6 +4750,7 @@ int main() {
     try {
         TestStaticTiltUpdateReducesTiltError();
         TestStaticTiltUpdateHonorsMinUpdateInterval();
+        TestStaticTiltUpdateHonorsMinStaticDuration();
         TestStaticTiltHardResetPreservesYaw();
         TestStaticGravityUpdateUsesAccelBiasToReduceFalseTilt();
         TestTiltLevelingKalmanUpdateReducesLowDynamicTiltError();
@@ -4556,6 +4803,8 @@ int main() {
         TestGnssVehicleReferencePositionVelocityCanDriveLeverArmXy();
         TestDefaultWheelSanityThresholdAllowsHighwaySpeed();
         TestNhcDoesNotDriveTiltInYawOnlyTiltHoldMode();
+        TestXyGyroTiltMeasurementAblationBlocksNhcTiltAndGyroBiasCorrection();
+        TestXyGyroTiltMeasurementAblationBlocksWheelTiltAndGyroBiasCorrection();
         TestGnssCourseYawMountStateUpdateDoesNotPullVelocity();
         TestGnssOutageEntryYawPrelockUsesYawMountState();
         TestGnssReacquisitionResetUsesYawMountStateAndPreservesIt();

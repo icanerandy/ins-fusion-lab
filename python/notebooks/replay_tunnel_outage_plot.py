@@ -35,6 +35,7 @@ from ins_fusion.analysis import (
     _prepare_matplotlib_cache_dir,
     run_log_files,
 )
+from ins_fusion.stable_replay_config import build_stable_replay_config, describe_replay_config
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -257,63 +258,9 @@ def select_tunnel_outage_segment(fixes: list[RawGnssFix], runs: list[GnssRun]) -
 
 
 def build_replay_config():
-    import ins_fusion_cpp as cpp
-
-    config = cpp.ReplayRunnerConfig()
-    config.enable_progress_log = False
-    config.enable_nhc = _env_flag("INS_FUSION_ENABLE_NHC", True)
-
-    # 这张长失锁图应该尽量复用当前主链配置，
-    # 否则图里看到的只是“旧基线能力”，不能代表现阶段真实效果。
-    config.filter.enable_full_3d_nominal_attitude = True
-    config.filter.enable_xy_gyro_tilt_propagation = False
-    config.filter.enable_tilt_leveling = False
-    config.filter.enable_static_tilt_update = False
-    config.filter.enable_gnss_course_yaw_only_update = True
-    config.filter.imu_to_vehicle_roll_rad = math.radians(179.87)
-    config.filter.imu_to_vehicle_pitch_rad = math.radians(-24.82)
-    config.filter.imu_to_vehicle_yaw_rad = math.radians(-179.97)
-    config.filter.enable_vehicle_reference_lever_arm_compensation = _env_flag(
-        "INS_FUSION_ENABLE_LEVER_ARM_COMPENSATION",
-        config.filter.enable_vehicle_reference_lever_arm_compensation,
-    )
-    config.filter.vehicle_ref_to_imu_x_m = _env_float(
-        "INS_FUSION_VEHICLE_REF_TO_IMU_X_M",
-        config.filter.vehicle_ref_to_imu_x_m,
-    )
-    config.filter.vehicle_ref_to_imu_y_m = _env_float(
-        "INS_FUSION_VEHICLE_REF_TO_IMU_Y_M",
-        config.filter.vehicle_ref_to_imu_y_m,
-    )
-    config.filter.vehicle_ref_to_imu_z_m = _env_float(
-        "INS_FUSION_VEHICLE_REF_TO_IMU_Z_M",
-        config.filter.vehicle_ref_to_imu_z_m,
-    )
-    config.filter.enable_nhc_outage_aware_gate = _env_flag(
-        "INS_FUSION_ENABLE_NHC_OUTAGE_AWARE",
-        config.filter.enable_nhc_outage_aware_gate,
-    )
-    config.filter.enable_nhc_relax_lateral_when_gnss_available = _env_flag(
-        "INS_FUSION_ENABLE_NHC_RELAX_LATERAL_WHEN_GNSS_AVAILABLE",
-        config.filter.enable_nhc_relax_lateral_when_gnss_available,
-    )
-    config.filter.nhc_lateral_noise_scale_when_gnss_available = _env_float(
-        "INS_FUSION_NHC_LATERAL_NOISE_SCALE_WHEN_GNSS_AVAILABLE",
-        config.filter.nhc_lateral_noise_scale_when_gnss_available,
-    )
-    config.filter.nhc_outage_initial_hold_s = _env_float(
-        "INS_FUSION_NHC_OUTAGE_INITIAL_HOLD_S",
-        config.filter.nhc_outage_initial_hold_s,
-    )
-    config.filter.nhc_outage_noise_ramp_s = _env_float(
-        "INS_FUSION_NHC_OUTAGE_NOISE_RAMP_S",
-        config.filter.nhc_outage_noise_ramp_s,
-    )
-    config.filter.nhc_outage_initial_noise_scale = _env_float(
-        "INS_FUSION_NHC_OUTAGE_INITIAL_NOISE_SCALE",
-        config.filter.nhc_outage_initial_noise_scale,
-    )
-    return config
+    # 这张长失锁图应该尽量复用当前稳定/实验主链配置，
+    # 否则图里看到的只是脚本自己写死的一套旧参数，和我们正在讨论的配置不是同一个系统。
+    return build_stable_replay_config(enable_progress_log=False)
 
 
 def _distance_m(east_a: float, north_a: float, east_b: float, north_b: float) -> float:
@@ -336,6 +283,7 @@ def generate_tunnel_plot() -> tuple[Path, Path]:
     )
 
     replay_config = build_replay_config()
+    print(f"[config] {describe_replay_config(replay_config)}", flush=True)
 
     print("[2/4] 回放当前稳定配置...", flush=True)
     history = run_log_files(WHEEL_SPEED_LOG, IMU_LOG, GNSS_JSON_LOG, replay_config)

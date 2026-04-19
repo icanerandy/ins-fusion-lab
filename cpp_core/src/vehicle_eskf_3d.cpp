@@ -511,6 +511,25 @@ VehicleEskf3D::ErrorMatrix CovarianceWithProtectedLeverArmXyForCurrentUpdate(
     );
 }
 
+VehicleEskf3D::ErrorMatrix CovarianceWithProtectedXyGyroTiltMeasurementStatesForCurrentUpdate(
+    const VehicleEskf3D::ErrorMatrix& covariance
+) {
+    // 这层保护专门服务于 xy_gyro_tilt 的 ablation：
+    //
+    // 大白话：
+    // - 我们想单独验证“xy gyro 连续传播”本身到底稳不稳
+    // - 那就得暂时切掉 wheel / NHC 顺着协方差去改 roll/pitch 和 x/y gyro bias 的侧门
+    return CovarianceWithProtectedIndicesForCurrentUpdate(
+        covariance,
+        {
+            VehicleEskf3D::kThetaX,
+            VehicleEskf3D::kThetaY,
+            VehicleEskf3D::kBiasGx,
+            VehicleEskf3D::kBiasGy,
+        }
+    );
+}
+
 VehicleEskf3D::ErrorMatrix CovarianceWithProtectedSlowStatesForCurrentUpdate(
     const VehicleEskf3D::ErrorMatrix& covariance,
     bool protect_odo_scale,
@@ -750,6 +769,7 @@ void VehicleEskf3D::Reset() {
     last_wheel_update_timestamp_ms_ = 0;
     last_nhc_attempt_timestamp_ms_ = 0;
     last_static_tilt_update_timestamp_ms_ = 0;
+    static_detected_start_timestamp_ms_ = 0;
     gnss_course_yaw_reference_feedback_active_ = false;
     gnss_course_yaw_reference_feedback_rad_ = 0.0;
     ResetGnssHealthyCourseReferenceState();
@@ -830,6 +850,7 @@ void VehicleEskf3D::Initialize(const core::NominalState3D& initial_state) {
     last_wheel_update_timestamp_ms_ = 0;
     last_nhc_attempt_timestamp_ms_ = 0;
     last_static_tilt_update_timestamp_ms_ = 0;
+    static_detected_start_timestamp_ms_ = 0;
     gnss_course_yaw_reference_feedback_active_ = false;
     gnss_course_yaw_reference_feedback_rad_ = 0.0;
     ResetGnssHealthyCourseReferenceState();
@@ -1170,6 +1191,21 @@ core::ReplayStepResult VehicleEskf3D::UpdateWheelSpeed(const core::WheelSpeedSam
         body_velocity_at_imu,
         last_body_angular_rate_radps_
     );
+    const bool disable_xy_gyro_tilt_wheel_measurement_correction =
+        config_.enable_full_3d_nominal_attitude &&
+        config_.enable_xy_gyro_tilt_propagation &&
+        (!config_.enable_xy_gyro_tilt_measurement_correction ||
+         !config_.enable_xy_gyro_tilt_wheel_measurement_correction);
+    const bool disable_xy_gyro_tilt_wheel_theta_measurement_correction =
+        disable_xy_gyro_tilt_wheel_measurement_correction ||
+        (config_.enable_full_3d_nominal_attitude &&
+         config_.enable_xy_gyro_tilt_propagation &&
+         !config_.enable_xy_gyro_tilt_wheel_theta_measurement_correction);
+    const bool disable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction =
+        disable_xy_gyro_tilt_wheel_measurement_correction ||
+        (config_.enable_full_3d_nominal_attitude &&
+         config_.enable_xy_gyro_tilt_propagation &&
+         !config_.enable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction);
     const LeverArmXyStateProtectionDecision lever_arm_xy_protection =
         EvaluateLeverArmXyStateProtectionDecision(
             wheel_sample.timestamp_ms,
@@ -1216,6 +1252,14 @@ core::ReplayStepResult VehicleEskf3D::UpdateWheelSpeed(const core::WheelSpeedSam
         // - 那么“转弯角速度”和“参考点速度”之间就天然耦合
         // - 这条 Jacobian 是让滤波器看见这种耦合，而不是把它全当噪声
         H.block<1, 3>(0, kBiasGx) = LeverArmBiasJacobian().row(0);
+        if (disable_xy_gyro_tilt_wheel_theta_measurement_correction) {
+            H(0, kThetaX) = 0.0;
+            H(0, kThetaY) = 0.0;
+        }
+        if (disable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction) {
+            H(0, kBiasGx) = 0.0;
+            H(0, kBiasGy) = 0.0;
+        }
     } else {
         const double yaw_rad = YawFromQuaternion(state_.q_nb);
         const double cos_yaw = std::cos(yaw_rad);
@@ -1253,9 +1297,26 @@ core::ReplayStepResult VehicleEskf3D::UpdateWheelSpeed(const core::WheelSpeedSam
     ErrorVector dx = ErrorVector::Zero();
     double nis = 0.0;
     ErrorMatrix covariance_for_wheel_update = covariance_;
+    if (disable_xy_gyro_tilt_wheel_theta_measurement_correction ||
+        disable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction) {
+        std::vector<int> protected_indices;
+        if (disable_xy_gyro_tilt_wheel_theta_measurement_correction) {
+            protected_indices.push_back(kThetaX);
+            protected_indices.push_back(kThetaY);
+        }
+        if (disable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction) {
+            protected_indices.push_back(kBiasGx);
+            protected_indices.push_back(kBiasGy);
+        }
+        covariance_for_wheel_update =
+            CovarianceWithProtectedIndicesForCurrentUpdate(
+                covariance_for_wheel_update,
+                protected_indices
+            );
+    }
     if (lever_arm_xy_protection.protect) {
         covariance_for_wheel_update =
-            CovarianceWithProtectedLeverArmXyForCurrentUpdate(covariance_);
+            CovarianceWithProtectedLeverArmXyForCurrentUpdate(covariance_for_wheel_update);
     }
 
     const bool accepted = RunKalmanUpdate<1>(
@@ -1324,6 +1385,16 @@ core::ReplayStepResult VehicleEskf3D::UpdateWheelSpeed(const core::WheelSpeedSam
                 FormatNis(lever_arm_xy_protection.gnss_velocity_nis) + ")";
         }
     }
+    if (disable_xy_gyro_tilt_wheel_measurement_correction) {
+        result.note += " | ablation: hold xy tilt/bg_x/bg_y from wheel";
+    } else {
+        if (disable_xy_gyro_tilt_wheel_theta_measurement_correction) {
+            result.note += " | ablation: hold xy tilt from wheel";
+        }
+        if (disable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction) {
+            result.note += " | ablation: hold bg_x/bg_y from wheel";
+        }
+    }
     FinalizeDebugRecord(&result, wheel_sample.timestamp_ms, core::ReplayEventKind::kWheelSpeed);
     return result;
 }
@@ -1359,6 +1430,11 @@ core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
         body_velocity_at_imu,
         body_angular_rate_radps
     );
+    const bool disable_xy_gyro_tilt_measurement_correction =
+        config_.enable_full_3d_nominal_attitude &&
+        config_.enable_xy_gyro_tilt_propagation &&
+        (!config_.enable_xy_gyro_tilt_measurement_correction ||
+         !config_.enable_xy_gyro_tilt_nhc_measurement_correction);
     const LeverArmXyStateProtectionDecision lever_arm_xy_protection =
         EvaluateLeverArmXyStateProtectionDecision(
             timestamp_ms,
@@ -1460,6 +1536,10 @@ core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
 
         if (config_.enable_xy_gyro_tilt_propagation) {
             H.block<2, 3>(0, kThetaX) = body_velocity_skew.block<2, 3>(1, 0);
+            if (disable_xy_gyro_tilt_measurement_correction) {
+                H.block<2, 2>(0, kThetaX).setZero();
+                H.block<2, 2>(0, kBiasGx).setZero();
+            }
         } else {
             // 当前主线虽然 nominal 里保留了 3D quaternion，
             // 但 roll / pitch 并没有走连续 gyro 传播，而是“yaw-only tilt hold”。
@@ -1524,6 +1604,12 @@ core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
     // 也没有稳定可信的在线 tilt 观测链路，
     // 那就不该允许 NHC 通过协方差耦合去“偷偷改 tilt”。
     ErrorMatrix covariance_for_update = covariance_;
+    if (disable_xy_gyro_tilt_measurement_correction) {
+        covariance_for_update =
+            CovarianceWithProtectedXyGyroTiltMeasurementStatesForCurrentUpdate(
+                covariance_for_update
+            );
+    }
     if (config_.enable_full_3d_nominal_attitude &&
         !config_.enable_xy_gyro_tilt_propagation) {
         covariance_for_update.row(kThetaX).setZero();
@@ -1598,6 +1684,9 @@ core::ReplayStepResult VehicleEskf3D::UpdateNhcConstraint(
                 " | hold lever-arm xy state: gnss velocity consistency failed (NIS=" +
                 FormatNis(lever_arm_xy_protection.gnss_velocity_nis) + ")";
         }
+    }
+    if (disable_xy_gyro_tilt_measurement_correction) {
+        result.note += " | ablation: hold xy tilt/bg_x/bg_y from NHC";
     }
     FinalizeDebugRecord(&result, timestamp_ms, core::ReplayEventKind::kImu);
     return result;
@@ -2645,6 +2734,14 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
     result.debug.static_detection.accel_abs_error_mps2 = accel_abs_error;
     result.debug.static_detection.gyro_abs_radps = gyro_abs_radps;
 
+    if (static_detected) {
+        if (static_detected_start_timestamp_ms_ <= 0) {
+            static_detected_start_timestamp_ms_ = imu_sample.timestamp_ms;
+        }
+    } else {
+        static_detected_start_timestamp_ms_ = 0;
+    }
+
     if (!static_detected) {
         result.note = "static constraint inactive";
         FinalizeDebugRecord(&result, imu_sample.timestamp_ms, core::ReplayEventKind::kImu);
@@ -2787,14 +2884,30 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
     double nis_tilt = 0.0;
     bool tilt_accepted = false;
     bool static_tilt_skipped_due_to_interval = false;
+    bool static_tilt_skipped_due_to_dwell = false;
 
     if (config_.enable_full_3d_nominal_attitude &&
         config_.enable_static_tilt_update) {
+        const double min_static_tilt_duration_s = std::max(
+            0.0,
+            config_.static_tilt_min_static_duration_s
+        );
+        if (min_static_tilt_duration_s > 0.0 &&
+            static_detected_start_timestamp_ms_ > 0) {
+            const double static_duration_s = static_cast<double>(
+                imu_sample.timestamp_ms - static_detected_start_timestamp_ms_
+            ) * 1e-3;
+            if (static_duration_s < min_static_tilt_duration_s) {
+                static_tilt_skipped_due_to_dwell = true;
+            }
+        }
+
         const double min_static_tilt_update_interval_s = std::max(
             0.0,
             config_.static_tilt_min_update_interval_s
         );
-        if (min_static_tilt_update_interval_s > 0.0 &&
+        if (!static_tilt_skipped_due_to_dwell &&
+            min_static_tilt_update_interval_s > 0.0 &&
             last_static_tilt_update_timestamp_ms_ > 0) {
             const double since_last_static_tilt_update_s = static_cast<double>(
                 imu_sample.timestamp_ms - last_static_tilt_update_timestamp_ms_
@@ -2807,6 +2920,7 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
 
     if (config_.enable_full_3d_nominal_attitude &&
         config_.enable_static_tilt_update &&
+        !static_tilt_skipped_due_to_dwell &&
         !static_tilt_skipped_due_to_interval) {
         // 静止重力量测：
         //   z = accel_measured_body
@@ -2978,6 +3092,9 @@ core::ReplayStepResult VehicleEskf3D::UpdateStaticConstraint(
     result.flags.static_zero_applied = true;
     if (tilt_accepted) {
         result.note = "apply ZUPT/ZARU/static-tilt Kalman updates";
+    } else if (static_tilt_skipped_due_to_dwell) {
+        result.note =
+            "apply ZUPT/ZARU Kalman updates | skip static tilt update: waiting for static dwell time";
     } else if (static_tilt_skipped_due_to_interval) {
         result.note =
             "apply ZUPT/ZARU Kalman updates | skip static tilt update: waiting for min update interval";

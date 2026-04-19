@@ -290,6 +290,42 @@ struct VehicleEskf3DConfig {
     // 但对当前低成本车载场景更稳定，也更符合工程先求能用的目标。
     bool enable_xy_gyro_tilt_propagation{false};
 
+    // 当 xy_gyro_tilt_propagation 开启时，是否允许 wheel / NHC 继续直接修
+    // dtheta_x / dtheta_y / dbg_x / dbg_y，默认 true。
+    //
+    // 这个开关是专门为 ablation 验证准备的：
+    // - 开着时，当前实现会让 wheel / NHC 在 full 3D 模式下继续通过 Jacobian
+    //   直接修正 roll/pitch 和 x/y gyro bias
+    // - 关掉时，我们只保留“xy gyro 传播”本身，
+    //   暂时切断这些量测对 tilt / x/y gyro bias 的正门和协方差侧门
+    //
+    // 大白话：
+    // - 如果关掉它之后爆炸明显收敛，
+    //   就说明问题更像“量测修正链太激进 / 不自洽”
+    // - 如果关掉它之后还是炸，
+    //   问题就更像“纯传播链自己有毛病”
+    bool enable_xy_gyro_tilt_measurement_correction{true};
+
+    // 当 xy_gyro_tilt_propagation 开启时，是否允许 wheel 继续直接修
+    // dtheta_x / dtheta_y / dbg_x / dbg_y，默认 true。
+    //
+    // 这个开关比上面的总开关更细：
+    // - 方便把锅继续拆到“是 wheel 在推坏 tilt/bias”
+    // - 还是“NHC 在推坏 tilt/bias”
+    bool enable_xy_gyro_tilt_wheel_measurement_correction{true};
+
+    // 当 xy_gyro_tilt_propagation 开启且 wheel 允许参与修正时，
+    // 是否继续允许 wheel 直接修 dtheta_x / dtheta_y，默认 true。
+    bool enable_xy_gyro_tilt_wheel_theta_measurement_correction{true};
+
+    // 当 xy_gyro_tilt_propagation 开启且 wheel 允许参与修正时，
+    // 是否继续允许 wheel 直接修 dbg_x / dbg_y，默认 true。
+    bool enable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction{true};
+
+    // 当 xy_gyro_tilt_propagation 开启时，是否允许 NHC 继续直接修
+    // dtheta_x / dtheta_y / dbg_x / dbg_y，默认 true。
+    bool enable_xy_gyro_tilt_nhc_measurement_correction{true};
+
     // 是否启用低频重力调平辅助，默认 false。
     // 这里保留开关，但不再默认打开。
     //
@@ -725,6 +761,17 @@ struct VehicleEskf3DConfig {
     // 这里默认仍保留 0 s，保证旧行为不变；
     // 稳定实验主线里可以通过配置把它抬高，例如 0.2 s / 0.5 s。
     double static_tilt_min_update_interval_s{0.0};
+
+    // static tilt 生效前要求“连续静止”维持多久，默认 0 s。
+    //
+    // 大白话：
+    // - 车刚停住、或者 stop-go 边缘，很容易瞬间满足静止门限
+    // - 但这类窗口里的重力方向不一定足够干净，太早调平容易把 roll/pitch 拉到错误基线
+    // - 所以这里再加一层“先连续静止一小段时间，再允许 static tilt 动手”
+    //
+    // 这层 dwell time 只约束 static tilt 本身；
+    // ZUPT / ZARU 仍然可以继续按现有静止检测工作，避免把整条静止链一刀砍掉。
+    double static_tilt_min_static_duration_s{0.0};
 
     // 是否在静止窗口里保留旧版“硬重置 tilt 到重力方向”的逻辑，默认 false。
     // 默认关闭的原因是：
@@ -1557,6 +1604,7 @@ private:
     std::int64_t last_wheel_update_timestamp_ms_{0};
     std::int64_t last_nhc_attempt_timestamp_ms_{0};
     std::int64_t last_static_tilt_update_timestamp_ms_{0};
+    std::int64_t static_detected_start_timestamp_ms_{0};
     std::int64_t last_body_motion_timestamp_ms_{0};
     double last_body_lateral_accel_mps2_{0.0};
     double last_gnss_velocity_consistency_nis_{0.0};

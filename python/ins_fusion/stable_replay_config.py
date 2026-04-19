@@ -57,6 +57,31 @@ def build_stable_replay_config(
         "INS_FUSION_ENABLE_XY_GYRO_TILT_PROPAGATION",
         False,
     )
+    filter_config.enable_xy_gyro_tilt_measurement_correction = env_flag(
+        "INS_FUSION_ENABLE_XY_GYRO_TILT_MEASUREMENT_CORRECTION",
+        filter_config.enable_xy_gyro_tilt_measurement_correction,
+    )
+    xy_gyro_tilt_wheel_corr_default = filter_config.enable_xy_gyro_tilt_measurement_correction
+    filter_config.enable_xy_gyro_tilt_wheel_measurement_correction = env_flag(
+        "INS_FUSION_ENABLE_XY_GYRO_TILT_WHEEL_MEASUREMENT_CORRECTION",
+        xy_gyro_tilt_wheel_corr_default,
+    )
+    xy_gyro_tilt_wheel_theta_corr_default = (
+        False if filter_config.enable_xy_gyro_tilt_propagation
+        else filter_config.enable_xy_gyro_tilt_wheel_measurement_correction
+    )
+    filter_config.enable_xy_gyro_tilt_wheel_theta_measurement_correction = env_flag(
+        "INS_FUSION_ENABLE_XY_GYRO_TILT_WHEEL_THETA_MEASUREMENT_CORRECTION",
+        xy_gyro_tilt_wheel_theta_corr_default,
+    )
+    filter_config.enable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction = env_flag(
+        "INS_FUSION_ENABLE_XY_GYRO_TILT_WHEEL_GYRO_BIAS_MEASUREMENT_CORRECTION",
+        filter_config.enable_xy_gyro_tilt_wheel_measurement_correction,
+    )
+    filter_config.enable_xy_gyro_tilt_nhc_measurement_correction = env_flag(
+        "INS_FUSION_ENABLE_XY_GYRO_TILT_NHC_MEASUREMENT_CORRECTION",
+        filter_config.enable_xy_gyro_tilt_measurement_correction,
+    )
     filter_config.enable_tilt_leveling = env_flag(
         "INS_FUSION_ENABLE_TILT_LEVELING",
         False,
@@ -487,6 +512,13 @@ def build_stable_replay_config(
         "INS_FUSION_STATIC_TILT_MIN_UPDATE_INTERVAL_S",
         static_tilt_min_update_interval_default_s,
     )
+    static_tilt_min_static_duration_default_s = (
+        1.0 if filter_config.enable_static_tilt_update else 0.0
+    )
+    filter_config.static_tilt_min_static_duration_s = env_float(
+        "INS_FUSION_STATIC_TILT_MIN_STATIC_DURATION_S",
+        static_tilt_min_static_duration_default_s,
+    )
     filter_config.enable_static_tilt_hard_reset = env_flag(
         "INS_FUSION_ENABLE_STATIC_TILT_HARD_RESET",
         filter_config.enable_static_tilt_hard_reset,
@@ -560,10 +592,21 @@ def describe_replay_config(config: cpp.ReplayRunnerConfig) -> str:
         "full3d="
         f"{config.filter.enable_full_3d_nominal_attitude}, "
         f"xy_gyro_tilt={config.filter.enable_xy_gyro_tilt_propagation}, "
+        "xy_gyro_tilt_meas_corr="
+        f"{config.filter.enable_xy_gyro_tilt_measurement_correction}, "
+        "xy_gyro_tilt_wheel_corr="
+        f"{config.filter.enable_xy_gyro_tilt_wheel_measurement_correction}, "
+        "xy_gyro_tilt_wheel_theta_corr="
+        f"{config.filter.enable_xy_gyro_tilt_wheel_theta_measurement_correction}, "
+        "xy_gyro_tilt_wheel_bg_corr="
+        f"{config.filter.enable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction}, "
+        "xy_gyro_tilt_nhc_corr="
+        f"{config.filter.enable_xy_gyro_tilt_nhc_measurement_correction}, "
         f"nhc={config.enable_nhc}, "
         f"tilt={config.filter.enable_tilt_leveling}, "
         f"static_tilt={config.filter.enable_static_tilt_update}, "
         f"static_tilt_min_interval_s={config.filter.static_tilt_min_update_interval_s:.2f}, "
+        f"static_tilt_min_static_duration_s={config.filter.static_tilt_min_static_duration_s:.2f}, "
         f"static_bias_blend={config.filter.enable_static_gyro_bias_blend}, "
         f"yaw_only_course={config.filter.enable_gnss_course_yaw_only_update}, "
         f"yaw_mount_state={config.filter.enable_yaw_mount_residual_state}, "

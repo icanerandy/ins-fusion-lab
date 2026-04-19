@@ -786,8 +786,32 @@ PYBIND11_MODULE(ins_fusion_cpp, module) {
             &VehicleEskf3DConfig::static_tilt_min_update_interval_s
         )
         .def_readwrite(
+            "static_tilt_min_static_duration_s",
+            &VehicleEskf3DConfig::static_tilt_min_static_duration_s
+        )
+        .def_readwrite(
             "enable_static_tilt_hard_reset",
             &VehicleEskf3DConfig::enable_static_tilt_hard_reset
+        )
+        .def_readwrite(
+            "enable_xy_gyro_tilt_measurement_correction",
+            &VehicleEskf3DConfig::enable_xy_gyro_tilt_measurement_correction
+        )
+        .def_readwrite(
+            "enable_xy_gyro_tilt_wheel_measurement_correction",
+            &VehicleEskf3DConfig::enable_xy_gyro_tilt_wheel_measurement_correction
+        )
+        .def_readwrite(
+            "enable_xy_gyro_tilt_wheel_theta_measurement_correction",
+            &VehicleEskf3DConfig::enable_xy_gyro_tilt_wheel_theta_measurement_correction
+        )
+        .def_readwrite(
+            "enable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction",
+            &VehicleEskf3DConfig::enable_xy_gyro_tilt_wheel_gyro_bias_measurement_correction
+        )
+        .def_readwrite(
+            "enable_xy_gyro_tilt_nhc_measurement_correction",
+            &VehicleEskf3DConfig::enable_xy_gyro_tilt_nhc_measurement_correction
         )
         .def_readwrite("enable_static_gyro_bias_blend", &VehicleEskf3DConfig::enable_static_gyro_bias_blend)
         .def_readwrite("static_gyro_bias_blend_alpha", &VehicleEskf3DConfig::static_gyro_bias_blend_alpha)

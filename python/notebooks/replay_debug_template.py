@@ -151,6 +151,10 @@ def _build_replay_config():
         "INS_FUSION_STATIC_TILT_MIN_UPDATE_INTERVAL_S",
         config.filter.static_tilt_min_update_interval_s,
     )
+    config.filter.static_tilt_min_static_duration_s = _env_float(
+        "INS_FUSION_STATIC_TILT_MIN_STATIC_DURATION_S",
+        config.filter.static_tilt_min_static_duration_s,
+    )
     config.filter.enable_static_tilt_hard_reset = _env_flag(
         "INS_FUSION_ENABLE_STATIC_TILT_HARD_RESET",
         config.filter.enable_static_tilt_hard_reset,
@@ -173,6 +177,7 @@ def _describe_replay_config(config) -> str:
         f"static_tilt_std_deg={math.degrees(config.filter.static_tilt_std_rad):.1f}, "
         f"static_tilt_gate={config.filter.static_tilt_nis_gate:.1f}, "
         f"static_tilt_min_interval_s={config.filter.static_tilt_min_update_interval_s:.2f}, "
+        f"static_tilt_min_static_duration_s={config.filter.static_tilt_min_static_duration_s:.2f}, "
         f"static_tilt_hard_reset={config.filter.enable_static_tilt_hard_reset}, "
         f"static_bias_blend={config.filter.enable_static_gyro_bias_blend}, "
         f"static_bias_alpha={config.filter.static_gyro_bias_blend_alpha:.2f}, "
