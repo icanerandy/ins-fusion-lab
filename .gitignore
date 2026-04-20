@@ -11,6 +11,7 @@ __pycache__/
 .pycache/
 .pytest_cache/
 .mypy_cache/
+.cache/
 
 # Matplotlib / notebook local cache
 .mpl-cache/
@@ -23,6 +24,8 @@ compile_commands.json
 
 # Generated artifacts and reports
 artifacts/
+runs/
+handoff/
 
 # OS / misc temp files
 *.swp
